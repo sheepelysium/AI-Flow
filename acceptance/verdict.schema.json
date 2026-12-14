@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticket", "verdict", "criteria", "summary"],
+  "properties": {
+    "ticket": {"type": "string"},
+    "verdict": {"type": "string", "enum": ["pass", "fail"]},
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion", "status", "command", "exit_code", "output_summary"],
+        "properties": {
+          "criterion": {"type": "string"},
+          "status": {"type": "string", "enum": ["pass", "fail", "not_verified"]},
+          "command": {"type": "string"},
+          "exit_code": {"type": ["integer", "null"]},
+          "output_summary": {"type": "string"}
+        }
+      }
+    },
+    "summary": {"type": "string"}
+  }
+}

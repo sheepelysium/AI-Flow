@@ -1,0 +1,83 @@
+"""用「角色」呼叫 agent，讓流程腳本不必知道現在用的是哪一家。
+
+用法：python scripts/run_agent.py <implementer|verifier> <prompt 檔> [--schema 檔] [--cwd 資料夾] [額外參數 ...]
+  agent 的回覆直接輸出到 stdout，exit code 跟著 agent。
+  --schema  輸出要符合的 JSON Schema 檔；會填進指令裡的 "{schema}"。
+            沒給的話，"{schema}" 和它前面那個參數（例如 --json-schema）會一起拿掉。
+  --cwd     agent 執行的資料夾，預設是專案根目錄。
+
+角色對應哪個 agent、各家的指令長什麼樣子，都寫在 ai-flow.toml。
+切換 agent 只要改 [roles] 的一行。
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from _flow import ROOT, load_config
+
+
+def build_command(template, prompt, schema):
+    cmd = []
+    for part in template:
+        if part == "{prompt}":
+            cmd.append(prompt)
+        elif part == "{schema}":
+            if schema is None:
+                cmd.pop()  # 連同前面的旗標一起拿掉
+            else:
+                cmd.append(schema)
+        else:
+            cmd.append(part)
+    return cmd
+
+
+def find_executable(name):
+    """Windows 上 npm 會在同一個資料夾放無副檔名的 sh 腳本和 .cmd，前者無法直接執行，所以先找 PATHEXT 的版本。"""
+    if sys.platform == "win32" and not Path(name).suffix:
+        for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep):
+            found = shutil.which(name + ext)
+            if found:
+                return found
+    return shutil.which(name)
+
+
+def main():
+    parser = argparse.ArgumentParser(usage=__doc__)
+    parser.add_argument("role")
+    parser.add_argument("prompt_file", type=Path)
+    parser.add_argument("--schema")
+    parser.add_argument("--cwd", default=str(ROOT))
+    args, extra = parser.parse_known_args()
+
+    cfg = load_config()
+    roles, agents = cfg["roles"], cfg["agents"]
+    if args.role not in roles:
+        raise SystemExit(f"未知的角色 {args.role}，可用：{', '.join(roles)}")
+
+    implementer, verifier = agents[roles["implementer"]], agents[roles["verifier"]]
+    if implementer["family"] == verifier["family"]:
+        print(f"拒絕執行：implementer 與 verifier 同屬 {verifier['family']}，"
+              "驗收者必須是不同家的模型。請修改 ai-flow.toml。", file=sys.stderr)
+        sys.exit(2)
+
+    agent = agents[roles[args.role]]
+    prompt = args.prompt_file.read_text(encoding="utf-8")
+    via_stdin = agent.get("prompt_via", "arg") == "stdin"
+    cmd = build_command(agent["cmd"], prompt, args.schema) + extra
+    executable = find_executable(cmd[0])
+    if executable is None:
+        raise SystemExit(f"找不到指令 {cmd[0]}（角色 {args.role} → {roles[args.role]}）")
+
+    result = subprocess.run(
+        [executable, *cmd[1:]], cwd=args.cwd,
+        input=prompt if via_stdin else None, encoding="utf-8",
+    )
+    sys.exit(result.returncode)
+
+
+if __name__ == "__main__":
+    main()

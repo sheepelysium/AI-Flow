@@ -1,0 +1,231 @@
+"""各流程腳本共用的工具。只用 Python 標準庫（需 3.11+）。"""
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def git_bytes(*args, cwd=None, check=True) -> bytes:
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    if check and result.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)} 失敗：{result.stderr.decode('utf-8', 'replace')}")
+    return result.stdout
+
+
+def git(*args, cwd=None, check=True) -> str:
+    return git_bytes(*args, cwd=cwd, check=check).decode("utf-8", "replace").strip()
+
+
+ROOT = Path(git("rev-parse", "--show-toplevel"))
+
+
+def flow_worktree_changes():
+    """列出可能混入 ticket commit 的改動，略過流程自己產生的報告。"""
+    entries = iter(git_bytes("status", "--porcelain", "-uall", "-z", cwd=ROOT)
+                   .decode("utf-8").split("\0"))
+    paths = []
+    for entry in filter(None, entries):
+        path = entry[3:]
+        if "R" in entry[:2] or "C" in entry[:2]:
+            paths.extend((path, next(entries)))
+        elif not path.startswith("verdicts/") and not (
+            entry[:2] in ("??", " M")
+            and re.fullmatch(r"reports/(?:里程碑成果|決定清單)-[\w-]+\.md", path)
+        ):
+            paths.append(path)
+    return paths
+
+
+def load_config():
+    with open(ROOT / "ai-flow.toml", "rb") as f:
+        return tomllib.load(f)
+
+
+def tag_name(ticket):
+    return f"accept/{ticket}"
+
+
+def read_lock(ticket):
+    """讀取鎖定 tag 的資訊。tag 必須是 annotated，訊息是 JSON。"""
+    tag = tag_name(ticket)
+    if git("tag", "-l", tag, cwd=ROOT) != tag:
+        raise SystemExit(f"找不到鎖定 tag {tag}，請先執行 lock_acceptance.py {ticket}")
+    message = git("tag", "-l", "--format=%(contents)", tag, cwd=ROOT)
+    try:
+        lock = json.loads(message)
+    except json.JSONDecodeError:
+        raise SystemExit(f"{tag} 不是 lock_acceptance.py 建立的 annotated tag")
+    lock["tag"] = tag
+    lock["commit"] = git("rev-list", "-n", "1", tag, cwd=ROOT)
+    return lock
+
+
+def export_from_ref(ref, paths, dest):
+    """把 ref 裡的 paths 解到 dest，先刪掉 dest 裡原有的同名路徑。"""
+    for p in paths:
+        target = dest / p
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    data = git_bytes("archive", "--format=tar", ref, "--", *paths, cwd=ROOT)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(dest, filter="data")
+
+
+def copy_worktree(dest):
+    """複製工作目錄中「已追蹤 + 未追蹤但未被忽略」的檔案，不帶快取與忽略檔。"""
+    listing = git_bytes("ls-files", "-co", "--exclude-standard", "-z", cwd=ROOT)
+    for rel in filter(None, listing.decode("utf-8").split("\0")):
+        src = ROOT / rel
+        if not src.is_file():
+            continue  # 已追蹤但在工作目錄被刪除
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def run_pytest(workdir, tests, cfg, junit_path):
+    """在 workdir 用鎖定的設定檔跑 pytest，回傳 (exit_code, 指令, 完整輸出)。"""
+    verify_cfg = cfg["verify"]
+    cmd = [
+        sys.executable, "-m", "pytest",
+        "-c", verify_cfg["pytest_config"],
+        "--rootdir", ".",
+        "--confcutdir", verify_cfg["locked_paths"][0],
+        "-p", "no:cacheprovider",
+        f"--junitxml={junit_path}",
+        *tests,
+    ]
+    env = dict(os.environ)
+    for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+        env.pop(name, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONPATH"] = os.pathsep.join(str(workdir / p) for p in verify_cfg["pythonpath"])
+    try:
+        result = subprocess.run(
+            cmd, cwd=workdir, env=env, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=verify_cfg["timeout_seconds"],
+        )
+        code, output = result.returncode, result.stdout + result.stderr
+    except subprocess.TimeoutExpired:
+        code, output = 124, f"逾時（{verify_cfg['timeout_seconds']} 秒）"
+    return code, " ".join(cmd[1:]), output
+
+
+def parse_junit(junit_path):
+    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    if not Path(junit_path).exists():
+        return counts
+    root = ET.parse(junit_path).getroot()
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    for suite in suites:
+        for key in counts:
+            counts[key] += int(suite.get(key, 0))
+    return counts
+
+
+def ticket_path(ticket, cfg):
+    return ROOT / cfg["spec"]["ticket_path"].format(ticket=ticket)
+
+
+def criterion_numbers(ticket_text, heading):
+    """只讀驗收標準段落的頂層編號，排除後續段落的清單。"""
+    match = re.search(rf"^{re.escape(heading)}[ \t]*\n(.*?)(?=^## |\Z)",
+                      ticket_text, re.MULTILINE | re.DOTALL)
+    return re.findall(r"^([1-9]\d*)[.)][ \t]+", match[1], re.MULTILINE) if match else []
+
+
+def precheck_cases(junit_path, criteria, module=None):
+    """實作前的機械檢查：每條標準都有實際執行的 test_c<編號>_，而且沒有任何測試已經通過。
+
+    write_acceptance.py（產生測試時）與 lock_acceptance.py（鎖定時）共用，
+    所以不管測試檔是怎麼來的，鎖定前都躲不掉這一關。
+    module 有給就只看該測試模組（例如 test_t16）的案例，同時被鎖定的舊票測試不算在內。
+    回傳 (錯誤訊息清單, 納入檢查的案例數)。
+    """
+    cases = ET.parse(junit_path).findall(".//testcase") if Path(junit_path).exists() else []
+    if module:
+        cases = [case for case in cases if module in case.get("classname", "").split(".")]
+    errors = []
+    if not cases:
+        errors.append("沒有收集到這張票的驗收測試" + (f"（模組 {module}）" if module else ""))
+    broken = [case.get("name", "") for case in cases
+              if case.find("skipped") is not None or case.find("error") is not None]
+    if broken:
+        errors.append("下列測試被 skip 或在執行前就出錯：" + "、".join(broken))
+    executed = [case for case in cases if case.get("name", "") not in broken]
+    missing = [f"test_c{number}_" for number in criteria
+               if not any(case.get("name", "").startswith(f"test_c{number}_") for case in executed)]
+    if missing:
+        errors.append("缺少實際執行的驗收測試：" + "、".join(missing))
+    passed = [case.get("name", "") for case in executed if case.find("failure") is None]
+    if passed:
+        errors.append("下列測試在實作前就通過（專案只有既有程式與新增空殼），請重寫讓它們能抓到缺漏：\n"
+                      + "\n".join(f"- {name}" for name in passed))
+    return errors, len(cases)
+
+
+def spec_fingerprint(ticket, tests, cfg):
+    """ticket 與測試檔內容的雜湊。規格檢查之後只要其中一個檔案被改過，雜湊就會不同。"""
+    files = [ticket_path(ticket, cfg)]
+    for test in tests:
+        target = ROOT / test.split("::")[0]
+        if target.is_dir():
+            files += sorted(f for f in target.rglob("*")
+                            if f.is_file() and "__pycache__" not in f.parts)
+        else:
+            files.append(target)
+    digest = hashlib.sha256()
+    for f in files:
+        digest.update(f.relative_to(ROOT).as_posix().encode("utf-8") + b"\0")
+        digest.update(f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def extract_json(text):
+    """從 agent 的輸出取出 JSON 物件。有些 CLI（例如 agy）會把結果包在 structured_output 裡。"""
+    try:
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            reply = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            raise SystemExit(f"agent 的輸出不是 JSON：\n{text[-1000:]}")
+    if isinstance(reply, dict) and isinstance(reply.get("structured_output"), dict):
+        return reply["structured_output"]
+    return reply
+
+
+def ask_agent(role, prompt, schema, cwd=None):
+    """請某個角色回答 prompt，回傳符合 schema（相對於專案根目錄的路徑）的 JSON 物件。
+
+    schema 內容會附在 prompt 後面，所以不支援 --json-schema 這類參數的 CLI 也能用。
+    cwd 用來讓 agent 在別的資料夾執行（例如空資料夾，讓它看不到專案檔案）。
+    """
+    schema_file = ROOT / schema
+    prompt += ("\n\n## 輸出格式\n\n只輸出一份符合以下 JSON Schema 的 JSON，不要有其他文字。\n\n"
+               f"```json\n{schema_file.read_text(encoding='utf-8').strip()}\n```\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        prompt_file = Path(tmp) / "prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        cmd = [sys.executable, str(ROOT / "scripts" / "run_agent.py"), role, str(prompt_file),
+               "--schema", str(schema_file)]
+        if cwd is not None:
+            cmd += ["--cwd", str(cwd)]
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode != 0:
+        raise SystemExit(f"{role} 執行失敗（exit {result.returncode}）：\n{result.stderr}")
+    return extract_json(result.stdout)

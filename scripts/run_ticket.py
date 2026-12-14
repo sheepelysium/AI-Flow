@@ -1,0 +1,140 @@
+"""步驟 5～8：鎖定之後自動跑「實作 → verify.py → review.py」，最多 3 輪，都通過就 commit。
+
+用法：python scripts/run_ticket.py T03
+前提：已由使用者執行 lock_acceptance.py（有 accept/T03 tag），
+      而且工作目錄沒有票外的未 commit 變動（verdicts/ 與流程報告除外）。
+
+結果：exit 0 → 已 commit「feat: T03 <ticket 標題>」，等使用者看 git log 與 verdict 後 push。
+      exit 1 → 3 輪都沒通過，停下來回報。
+      exit 3 → 規格問題，交給使用者決定。
+"""
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from _flow import ROOT, flow_worktree_changes, git, load_config, read_lock, ticket_path
+
+MAX_ROUNDS = 3
+SPEC_ISSUE_PREFIX = "規格問題"
+
+
+def run_script(name, *args):
+    result = subprocess.run([sys.executable, str(ROOT / "scripts" / name), *args], cwd=ROOT,
+                            capture_output=True, encoding="utf-8", errors="replace")
+    output = result.stdout + result.stderr
+    print(output.rstrip())
+    return result.returncode, output
+
+
+def regression_tickets(ticket):
+    """其他已鎖定且已有 feat commit 的票。鎖了但還沒完成的票不算，免得一張失敗的票拖垮後面每一張。"""
+    tags = git("tag", "-l", "accept/*", cwd=ROOT).split()
+    others = [t.split("/", 1)[1] for t in tags if t != f"accept/{ticket}"]
+    return [t for t in others if git("log", "--format=%h", f"--grep=^feat: {t} ", cwd=ROOT)]
+
+
+def run_regression(ticket):
+    """commit 前逐票跑其他已完成票的鎖定測試。回傳失敗說明，全部通過回傳空字串。"""
+    failed = []
+    for other in regression_tickets(ticket):
+        code, output = run_script("verify.py", other, "--no-write")
+        if code != 0:
+            failed.append(f"### {other}\n{output[-1500:]}")
+    if not failed:
+        return ""
+    return ("跨票回歸失敗：這次的實作讓下列已完成 ticket 的鎖定測試不再通過。"
+            "請修改實作，讓本票與這些票的鎖定測試同時通過（不得修改 acceptance/）。\n\n" + "\n\n".join(failed))
+
+
+def run_implementer(ticket, lock, cfg, feedback):
+    prompt = (ROOT / "prompts" / "implement.md").read_text(encoding="utf-8")
+    prompt = prompt.replace("<ticket>", ticket).replace("<tests>", "、".join(f"`{t}`" for t in lock["tests"]))
+    if feedback:
+        prompt += f"\n\n## 上一輪驗收沒有通過\n\n```\n{feedback[-4000:]}\n```\n"
+    agent = cfg["agents"][cfg["roles"]["implementer"]]
+    with tempfile.TemporaryDirectory() as tmp:
+        prompt_file = Path(tmp) / "prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "run_agent.py"), "implementer", str(prompt_file),
+             *agent.get("implement_args", [])],
+            cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace")
+    reply = result.stdout.strip()
+    print(f"  implementer 結束（exit {result.returncode}）：{reply[-500:]}")
+    if result.returncode != 0:
+        print(f"  stderr：{result.stderr.strip()[-1500:]}")
+        reply = reply or result.stderr.strip()
+    return result.returncode, reply
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit(__doc__)
+    sys.stdout.reconfigure(line_buffering=True)
+    ticket = sys.argv[1]
+    cfg = load_config()
+    lock = read_lock(ticket)
+    dirty = flow_worktree_changes()
+    if dirty:
+        raise SystemExit("工作目錄有未 commit 的變動，請先處理再開始：\n  " + "\n  ".join(dirty))
+
+    title = ticket_path(ticket, cfg).read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip()
+    if title.startswith(ticket):
+        title = title[len(ticket):].strip()
+
+    feedback = ""
+    for round_no in range(1, MAX_ROUNDS + 1):
+        print(f"\n===== 第 {round_no}/{MAX_ROUNDS} 輪：implementer（{cfg['roles']['implementer']}）實作 {ticket} =====")
+        code, reply = run_implementer(ticket, lock, cfg, feedback)
+        if reply.lstrip().startswith(SPEC_ISSUE_PREFIX):
+            print(f"{ticket}: implementer 回報規格問題，停下來交給使用者")
+            sys.exit(3)
+        if code != 0:
+            feedback = f"implementer 執行失敗（exit {code}）：{reply[-2000:]}"
+            continue
+
+        print("\n--- 機械式驗收 verify.py ---")
+        code, output = run_script("verify.py", ticket)
+        if code != 0:
+            feedback = output
+            continue
+
+        print("\n--- 跨票回歸：其他已完成票的鎖定測試 ---")
+        regression = run_regression(ticket)
+        if regression:
+            print(regression[:2000])
+            feedback = regression
+            continue
+        print(f"跨票回歸通過（{len(regression_tickets(ticket))} 張）")
+
+        # 讓 review 的 git diff HEAD 也看得到新檔案（只標記，不真的加入 index 內容）
+        new_files = [p for p in flow_worktree_changes() if not git("ls-files", "--", p, cwd=ROOT)]
+        if new_files:
+            git("add", "-N", "--", *new_files, cwd=ROOT)
+
+        print("\n--- 審查式驗收 review.py ---")
+        code, output = run_script("review.py", ticket)
+        if code == 3:
+            sys.exit(3)
+        if code != 0:
+            feedback = output
+            continue
+
+        files = flow_worktree_changes()
+        verdicts = [f"verdicts/{ticket}.{kind}" for kind in ("json", "machine.json", "spec.json", "spec.md")
+                    if (ROOT / "verdicts" / f"{ticket}.{kind}").exists()]
+        git("add", "--", *files, *verdicts, cwd=ROOT)
+        git("commit", "-q", "-m", f"feat: {ticket} {title}", "--", *files, *verdicts, cwd=ROOT)
+        print(f"\n{ticket}: 驗收通過，已 commit（{len(files)} 個檔案 + {len(verdicts)} 個 verdict）")
+        print(git("log", "-1", "--stat", cwd=ROOT))
+        print("\n下一步（使用者）：看過 git log 與 verdicts 後 push")
+        sys.exit(0)
+
+    print(f"\n{ticket}: {MAX_ROUNDS} 輪都沒有通過，停下來回報。最後一次的原因：\n{feedback[-2000:]}")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

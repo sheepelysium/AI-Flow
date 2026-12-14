@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ticket",
+    "test_code",
+    "shells",
+    "notes"
+  ],
+  "properties": {
+    "ticket": {
+      "type": "string"
+    },
+    "test_code": {
+      "type": "string",
+      "description": "測試檔的完整 Python 原始碼"
+    },
+    "shells": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "code"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

@@ -1,0 +1,412 @@
+"""里程碑流程的本機回歸測試。所有模型、tag、遠端操作均以替身模擬。"""
+
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import autopilot
+import lock_acceptance
+import spec_check
+import write_acceptance
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    tickets = tmp_path / "tickets"
+    tickets.mkdir()
+    (tmp_path / "verdicts").mkdir()
+    cfg = {"spec": {"ticket_path": "tickets/{ticket}.md", "criteria_heading": "## 驗收標準"},
+           "verify": {"locked_paths": ["acceptance"], "pythonpath": ["."], "pytest_config": "acceptance/pytest.ini",
+                      "timeout_seconds": 10}, "roles": {"verifier": "stub"}}
+    monkeypatch.setattr(autopilot, "ROOT", tmp_path)
+    monkeypatch.setattr(autopilot, "ticket_path", lambda ticket, _: tickets / f"{ticket}.md")
+    monkeypatch.setattr(autopilot, "PROGRESS", tmp_path / ".cache" / "進度.html")
+    return tmp_path, cfg
+
+
+def write_ticket(root, ticket, deps="無"):
+    (root / "tickets" / f"{ticket}.md").write_text(
+        f"# {ticket} 測試票\n依賴: {deps}\n\n## 背景與目標\n本機模擬。\n"
+        "\n## 驗收標準\n1. 第一條\n2. 第二條\n\n## 自行決定\n"
+        f"- 選這個做法的理由。重跑票: {ticket}。\n", encoding="utf-8")
+
+
+def test_preflight_checks_order_and_external_dependencies(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T01")
+    write_ticket(root, "T02", "T01")
+    write_ticket(root, "T03", "T03")
+    completed = Mock(return_value=False)
+    monkeypatch.setattr(autopilot, "has_feat_commit", completed)
+    assert autopilot.preflight(["T01", "T02"], cfg) == {"T01": [], "T02": ["T01"]}
+    with pytest.raises(SystemExit, match="排在它之前"):
+        autopilot.preflight(["T02", "T01"], cfg)
+    with pytest.raises(SystemExit, match="循環依賴"):
+        autopilot.preflight(["T03"], cfg)
+    with pytest.raises(SystemExit, match="批次外依賴 T01 尚未完成"):
+        autopilot.preflight(["T02"], cfg)
+    completed.return_value = True
+    assert autopilot.preflight(["T02"], cfg) == {"T02": ["T01"]}
+    with pytest.raises(SystemExit, match="只能"):
+        autopilot.preflight(["T01", "T01"], cfg)
+
+
+def test_locked_and_unlocked_tickets_use_different_failure_paths(workspace, monkeypatch):
+    _, cfg = workspace
+    monkeypatch.setattr(autopilot, "update", Mock())
+    monkeypatch.setattr(autopilot, "has_feat_commit", Mock(return_value=False))
+    locked = Mock(return_value=False)
+    monkeypatch.setattr(autopilot, "is_locked", locked)
+    runner = Mock(return_value=3)
+    audit = Mock()
+    monkeypatch.setattr(autopilot, "run", runner)
+    monkeypatch.setattr(autopilot, "record", audit)
+    assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("blocked", 3)
+    runner.assert_called_once_with("write_acceptance.py", "T01")
+    audit.assert_not_called()
+    runner.reset_mock()
+    locked.return_value = True
+    assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("stop", 3)
+    runner.assert_called_once_with("run_ticket.py", "T01")
+    locked.return_value = False
+    runner.side_effect = [0, 3]
+    assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("stop", 1)
+    audit.assert_not_called()
+
+
+def test_blocker_skips_transitive_dependents_keeps_independent_and_writes_reports(workspace, monkeypatch):
+    root, cfg = workspace
+    deps = {"T01": [], "T02": ["T01"], "T03": ["T02"], "T04": []}
+    for ticket, parents in deps.items():
+        write_ticket(root, ticket, ", ".join(parents) or "無")
+    (root / "verdicts" / "T01.spec.md").write_text(
+        "## 必須先處理\n\n- 這是 blocker\n\n## 需要你回答\n\n- 這是參考問題\n\n## 例子表\n",
+        encoding="utf-8")
+    pipeline = Mock(side_effect=[("blocked", "規格有問題", 3), ("done", "通過", 0)])
+    push = Mock()
+    monkeypatch.setattr(autopilot, "run_ticket_pipeline", pipeline)
+    monkeypatch.setattr(autopilot.subprocess, "run", push)
+    assert autopilot.execute(list(deps), deps, cfg, True, "M4") == 3
+    assert [call.args[0] for call in pipeline.call_args_list] == ["T01", "T04"]
+    assert autopilot.STATE["tickets"]["T02"]["status"] == "dependency"
+    assert autopilot.STATE["tickets"]["T03"]["status"] == "dependency"
+    push.assert_not_called()
+    report = (root / "reports" / "里程碑成果-M4.md").read_text(encoding="utf-8")
+    checklist = (root / "reports" / "決定清單-M4.md").read_text(encoding="utf-8")
+    assert "完成 1/4" in report and "push 未執行" in report
+    assert "這是參考問題" in checklist and "這是 blocker" not in checklist
+    assert "重跑票: T01" in checklist and "- [ ] T03" in checklist
+    assert 'http-equiv="refresh"' not in autopilot.PROGRESS.read_text(encoding="utf-8")
+    decisions = root / "reports" / "決定清單-M4.md"
+    decisions.write_text(checklist.replace("- [ ] T03", "- [x] T03"), encoding="utf-8")
+    autopilot.write_reports("M4", cfg, elapsed=1)
+    assert "- [x] T03" in decisions.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("failure", "expected"), [(1, 1), (3, 3)])
+def test_fatal_stage_stops_independent_work(workspace, monkeypatch, failure, expected):
+    root, cfg = workspace
+    deps = {"T01": [], "T02": []}
+    for ticket in deps:
+        write_ticket(root, ticket)
+    pipeline = Mock(return_value=("stop", "鎖後失敗", failure))
+    monkeypatch.setattr(autopilot, "run_ticket_pipeline", pipeline)
+    push = Mock()
+    monkeypatch.setattr(autopilot.subprocess, "run", push)
+    assert autopilot.execute(list(deps), deps, cfg, True, "M4") == expected
+    pipeline.assert_called_once_with("T01", cfg)
+    assert autopilot.STATE["tickets"]["T02"]["status"] == "pending"
+    push.assert_not_called()
+
+
+@pytest.mark.parametrize("push_exit", [0, 1])
+def test_success_audit_is_written_after_operation(workspace, monkeypatch, push_exit):
+    root, cfg = workspace
+    write_ticket(root, "T01")
+    monkeypatch.setattr(autopilot, "has_feat_commit", Mock(return_value=False))
+    monkeypatch.setattr(autopilot, "is_locked", Mock(return_value=False))
+    monkeypatch.setattr(autopilot, "git", Mock(return_value="local-test"))
+    operations = Mock()
+    operations.stage.return_value = 0
+    operations.push.return_value = subprocess.CompletedProcess([], push_exit)
+    monkeypatch.setattr(autopilot, "run", operations.stage)
+    monkeypatch.setattr(autopilot, "record", operations.audit)
+    monkeypatch.setattr(autopilot.subprocess, "run", operations.push)
+    assert autopilot.execute(["T01"], {"T01": []}, cfg, True, "M4") == push_exit
+    assert [call[0] for call in operations.mock_calls] == (
+        ["stage", "stage", "audit", "stage", "push"] + (["audit"] if push_exit == 0 else []))
+    assert operations.mock_calls[1].args[0] == "lock_acceptance.py"
+    operations.push.assert_called_once_with(["git", "push", "--no-follow-tags"], cwd=root)
+
+
+def test_generated_checks_actual_criterion_names_and_parametrized_passes(workspace, monkeypatch):
+    root, cfg = workspace
+    monkeypatch.setattr(write_acceptance, "ROOT", root)
+    monkeypatch.setattr(write_acceptance, "copy_worktree", lambda target: prepare_pytest_files(target))
+    path = "acceptance/test_t16.py"
+    bad = {"test_code": "import pytest\n\n@pytest.mark.parametrize('value', [1, 2])\n"
+           "def test_c1_case(value):\n    assert value == 1\n\ndef test_c20_wrong():\n    assert False\n"
+           "def test_c2_unused():\n    assert False\ntest_c2_unused.__test__ = False\n", "shells": []}
+    error, total = write_acceptance.try_generated(bad, path, cfg, ["1", "2"])
+    assert total == 3
+    assert "test_c1_case[1]" in error
+    assert "test_c1_case[2]" not in error
+    assert "缺少實際執行的驗收測試：test_c2_" in error
+    good = {"test_code": "from feature import result\n\ndef test_c1_missing():\n    assert result(1) == 'a'\n"
+            "\ndef test_c2_missing():\n    assert result(2) == 'b'\n",
+            "shells": [{"path": "src/feature.py", "code": "def result(value):\n    raise NotImplementedError\n"}]}
+    cfg["verify"]["pythonpath"].append("src")
+    assert write_acceptance.try_generated(good, path, cfg, ["1", "2"]) == (None, 2)
+
+
+def prepare_pytest_files(target):
+    (target / "acceptance").mkdir()
+    (target / "acceptance" / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+
+
+def test_retries_send_failed_case_names_and_preserve_previous_test(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T16")
+    monkeypatch.setattr(write_acceptance, "ROOT", root)
+    monkeypatch.setattr(write_acceptance, "load_config", lambda: cfg)
+    monkeypatch.setattr(write_acceptance, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(write_acceptance, "git", Mock(return_value=""))
+    monkeypatch.setattr(spec_check, "run_blind", Mock(return_value={}))
+    prepare_pytest_files(root)
+    test_path = root / "acceptance" / "test_t16.py"
+    test_path.write_text("# 既有測試\n", encoding="utf-8")
+    prompts = root / "prompts"
+    prompts.mkdir()
+    (prompts / "write_acceptance.md").write_text("fixture", encoding="utf-8")
+    reply = Mock(return_value={"ticket": "T16", "test_code": "def test_c1_pass():\n    pass\n", "shells": []})
+    monkeypatch.setattr(write_acceptance, "ask_agent", reply)
+    monkeypatch.setattr(write_acceptance, "copy_worktree", prepare_pytest_files)
+    monkeypatch.setattr(sys, "argv", ["write_acceptance.py", "T16", "--force"])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    with pytest.raises(SystemExit) as exc:
+        write_acceptance.main()
+    assert exc.value.code == 1
+    assert reply.call_count == write_acceptance.MAX_ATTEMPTS
+    assert "test_c1_pass" in reply.call_args.args[1] and "test_c2_" in reply.call_args.args[1]
+    assert test_path.read_text(encoding="utf-8") == "# 既有測試\n"
+    write_acceptance.git.assert_called_once_with("tag", "-l", "accept/T16", cwd=root)
+
+
+def test_lock_rejects_spec_bypass(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["lock_acceptance.py", "T16", "--no-spec-check"])
+    monkeypatch.setattr(lock_acceptance, "git", Mock())
+    with pytest.raises(SystemExit, match="必須先通過規格檢查"):
+        lock_acceptance.main()
+    lock_acceptance.git.assert_not_called()
+
+
+def test_missing_dependency_field_is_rejected_unless_ticket_is_done(workspace, monkeypatch):
+    root, cfg = workspace
+    (root / "tickets" / "T05.md").write_text("# T05 沒寫依賴\n\n## 驗收標準\n1. 一條\n", encoding="utf-8")
+    done = Mock(return_value=False)
+    monkeypatch.setattr(autopilot, "has_feat_commit", done)
+    with pytest.raises(SystemExit, match="缺少依賴欄"):
+        autopilot.preflight(["T05"], cfg)
+    done.return_value = True
+    assert autopilot.preflight(["T05"], cfg) == {"T05": []}
+
+
+def test_blocked_ticket_reports_kept_test_commit(workspace, monkeypatch):
+    _, cfg = workspace
+    monkeypatch.setattr(autopilot, "update", Mock())
+    monkeypatch.setattr(autopilot, "has_feat_commit", Mock(return_value=False))
+    monkeypatch.setattr(autopilot, "is_locked", Mock(return_value=False))
+    monkeypatch.setattr(autopilot, "run", Mock(return_value=3))
+    log = Mock(return_value="abc1234")
+    monkeypatch.setattr(autopilot, "git", log)
+    status, note, code = autopilot.run_ticket_pipeline("T01", cfg)
+    assert (status, code) == ("blocked", 3)
+    assert "abc1234" in note and "保留未還原" in note
+    assert "--grep=^test: T01 " in log.call_args.args
+
+
+def test_reports_separate_test_scope_and_keep_manual_files(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T01")
+    reports = root / "reports"
+    reports.mkdir()
+    (reports / "里程碑成果-M4.md").write_text("# 手寫成果\n", encoding="utf-8")
+    (reports / "決定清單-M4.md").write_text("# 手寫清單\n- [x] T01\n", encoding="utf-8")
+    autopilot.STATE.update(order=["T01"], push="未授權",
+                           tickets={"T01": {"status": "done", "secs": 1.0, "note": "通過", "tests": "12/12（通過）"}})
+    summary, decisions = autopilot.write_reports("M4", cfg, elapsed=1)
+    assert (reports / "里程碑成果-M4-先前.md").read_text(encoding="utf-8") == "# 手寫成果\n"
+    assert (reports / "決定清單-M4-先前.md").read_text(encoding="utf-8") == "# 手寫清單\n- [x] T01\n"
+    text = summary.read_text(encoding="utf-8")
+    assert text.startswith(autopilot.REPORT_MARK)
+    assert "| 12/12（通過） |" in text and "跨票回歸：" in text
+    assert "里程碑成果-M4-先前.md" in text
+    assert "- [x] T01" in decisions.read_text(encoding="utf-8")
+    autopilot.write_reports("M4", cfg, elapsed=1)
+    assert not (reports / "里程碑成果-M4-先前2.md").exists()
+
+
+# ---- 鎖定這一關：測試檔不管怎麼來的，都要過實作前的機械檢查 ----
+
+import _flow
+
+
+def lock_fixture(root, cfg, monkeypatch, test_code, feature_code):
+    """讓 lock_acceptance.main() 在暫存目錄真的跑 pytest；git 與規格檢查用替身。"""
+    write_ticket(root, "T16")
+
+    def copy(target):
+        prepare_pytest_files(target)
+        (target / "acceptance" / "test_t16.py").write_text(test_code, encoding="utf-8")
+        (target / "acceptance" / "test_t01.py").write_text("def test_c1_old_ticket():\n    pass\n", encoding="utf-8")
+        (target / "feature.py").write_text(feature_code, encoding="utf-8")
+
+    prepare_pytest_files(root)
+    calls = Mock(return_value="")
+    monkeypatch.setattr(lock_acceptance, "ROOT", root)
+    monkeypatch.setattr(lock_acceptance, "load_config", lambda: cfg)
+    monkeypatch.setattr(lock_acceptance, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(lock_acceptance, "spec_check_status", lambda *_: (True, "規格檢查通過"))
+    monkeypatch.setattr(lock_acceptance, "copy_worktree", copy)
+    monkeypatch.setattr(lock_acceptance, "export_from_ref", lambda *_: None)
+    monkeypatch.setattr(lock_acceptance, "git", calls)
+    monkeypatch.setattr(sys, "argv", ["lock_acceptance.py", "T16", "acceptance"])
+    return calls
+
+
+def tag_created(calls):
+    return any(call.args[:2] == ("tag", "-a") for call in calls.call_args_list)
+
+
+STUB = "def result(value):\n    raise NotImplementedError\n"
+GOOD_TESTS = ("from feature import result\n\ndef test_c1_a():\n    assert result(1) == 'a'\n"
+              "\ndef test_c2_b():\n    assert result(2) == 'b'\n")
+
+
+def test_lock_refuses_tests_that_already_pass(workspace, monkeypatch):
+    root, cfg = workspace
+    calls = lock_fixture(root, cfg, monkeypatch, GOOD_TESTS.replace("assert result(2) == 'b'", "assert True"), STUB)
+    with pytest.raises(SystemExit, match="機械檢查沒過") as exc:
+        lock_acceptance.main()
+    assert "test_c2_b" in str(exc.value) and "test_c1_a" not in str(exc.value)
+    assert "test_c1_old_ticket" not in str(exc.value)  # 一起鎖定的舊票測試不算在這張票頭上
+    assert not tag_created(calls)
+
+
+def test_lock_refuses_criterion_without_test(workspace, monkeypatch):
+    root, cfg = workspace
+    only_first = "from feature import result\n\ndef test_c1_a():\n    assert result(1) == 'a'\n"
+    calls = lock_fixture(root, cfg, monkeypatch, only_first, STUB)
+    with pytest.raises(SystemExit, match="缺少實際執行的驗收測試：test_c2_"):
+        lock_acceptance.main()
+    assert not tag_created(calls)
+
+
+def test_lock_creates_tag_when_every_test_fails_before_implementation(workspace, monkeypatch):
+    root, cfg = workspace
+    calls = lock_fixture(root, cfg, monkeypatch, GOOD_TESTS, STUB)
+    lock_acceptance.main()
+    assert tag_created(calls)
+
+
+def test_lock_refuses_to_recreate_existing_tag(workspace, monkeypatch):
+    root, cfg = workspace
+    calls = lock_fixture(root, cfg, monkeypatch, GOOD_TESTS, STUB)
+    calls.side_effect = lambda *args, **_: "accept/T16" if args[:2] == ("tag", "-l") else ""
+    with pytest.raises(SystemExit, match="已存在"):
+        lock_acceptance.main()
+    assert not tag_created(calls)
+    assert all("-f" not in call.args for call in calls.call_args_list)
+
+
+# ---- 其他把關 ----
+
+def test_write_acceptance_refuses_locked_ticket(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T16")
+    monkeypatch.setattr(write_acceptance, "ROOT", root)
+    monkeypatch.setattr(write_acceptance, "load_config", lambda: cfg)
+    monkeypatch.setattr(write_acceptance, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(write_acceptance, "git", Mock(return_value="accept/T16"))
+    verifier = Mock()
+    monkeypatch.setattr(write_acceptance, "ask_agent", verifier)
+    monkeypatch.setattr(sys, "argv", ["write_acceptance.py", "T16", "--force"])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    with pytest.raises(SystemExit, match="已鎖定"):
+        write_acceptance.main()
+    verifier.assert_not_called()
+
+
+def test_spec_check_is_void_when_sources_change_during_check(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T16")
+    cfg["spec"]["reference_docs"] = []
+    prepare_pytest_files(root)
+    (root / "acceptance" / "test_t16.py").write_text("def test_c1_a():\n    assert False\n", encoding="utf-8")
+    (root / "prompts").mkdir()
+    (root / "prompts" / "spec_check.md").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(spec_check, "ROOT", root)
+    monkeypatch.setattr(spec_check, "load_config", lambda: cfg)
+    monkeypatch.setattr(spec_check, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(spec_check, "run_blind", Mock(return_value={}))
+    monkeypatch.setattr(spec_check, "ask_agent", Mock(return_value={
+        "ticket": "T16", "verdict": "pass", "summary": "ok", "issues": [],
+        "examples": [{"criterion": "1", "test": "test_c1_a"}]}))
+    monkeypatch.setattr(spec_check, "spec_fingerprint", Mock(side_effect=["before", "after"]))
+    monkeypatch.setattr(sys, "argv", ["spec_check.py", "T16", "acceptance/test_t16.py"])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    with pytest.raises(SystemExit) as exc:
+        spec_check.main()
+    assert "被改動" in str(exc.value.code)  # 字串訊息 → 行程 exit 1，不是 0 也不是 3
+    assert not (root / "verdicts" / "T16.spec.json").exists()  # 不留下可拿去鎖定的通過紀錄
+
+
+def test_worktree_filter_only_exempts_verdicts_and_generated_reports(monkeypatch):
+    status = "\0".join([
+        "?? verdicts/T16.json",
+        "?? reports/決定清單-M4.md",
+        " M reports/里程碑成果-M4-先前.md",
+        "M  reports/決定清單-M4.md",          # 已 staged：不放行
+        "?? reports/eval3.json",              # 其他報告：不放行
+        "?? reports/sub/決定清單-M4.md",       # 子資料夾：不放行
+        " M scripts/verify.py",
+        " M acceptance/test_t01.py",
+        "R  src/new.py", "src/old.py",
+        "",
+    ]).encode("utf-8")
+    monkeypatch.setattr(_flow, "git_bytes", lambda *_, **__: status)
+    assert _flow.flow_worktree_changes() == [
+        "reports/決定清單-M4.md", "reports/eval3.json", "reports/sub/決定清單-M4.md",
+        "scripts/verify.py", "acceptance/test_t01.py", "src/new.py", "src/old.py"]
+
+
+def test_regression_runs_other_finished_locks_without_writing_verdicts(monkeypatch):
+    import run_ticket
+    tags = "accept/T01\naccept/T02\naccept/T03\naccept/T05"
+    finished = {"T01", "T02", "T05"}
+
+    def fake_git(*args, cwd=None, check=True):
+        if args[:2] == ("tag", "-l"):
+            return tags
+        grep = next(a for a in args if a.startswith("--grep="))
+        return "abc" if grep.split()[1] in finished else ""
+
+    calls = []
+
+    def fake_script(name, *args):
+        calls.append((name, *args))
+        return (1, "T02: fail") if args[0] == "T02" else (0, "pass")
+
+    monkeypatch.setattr(run_ticket, "git", fake_git)
+    monkeypatch.setattr(run_ticket, "run_script", fake_script)
+    assert run_ticket.regression_tickets("T05") == ["T01", "T02"]
+    feedback = run_ticket.run_regression("T05")
+    assert calls == [("verify.py", "T01", "--no-write"), ("verify.py", "T02", "--no-write")]
+    assert "跨票回歸失敗" in feedback and "### T02" in feedback and "### T01" not in feedback
+    finished.discard("T02")
+    calls.clear()
+    assert run_ticket.run_regression("T05") == ""

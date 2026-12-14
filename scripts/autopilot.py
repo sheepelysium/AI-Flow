@@ -1,0 +1,343 @@
+"""依已授權的里程碑清單執行 ticket。
+
+用法：python scripts/autopilot.py T03 T04 [--milestone M4] [--push]
+鎖前規格檢查 exit 3 只擋該票及其下游。其他失敗停止整批。
+全數完成且有 --push 才推送。結果及重跑勾選寫入 reports/。
+"""
+
+import argparse
+import html
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import date, datetime
+
+from _flow import ROOT, flow_worktree_changes, git, load_config, ticket_path
+
+RECORD = ROOT / "docs" / "授權紀錄.md"
+PROGRESS = ROOT / ".cache" / "進度.html"
+
+# 進度頁的狀態：ticket -> {"stage", "tests", "secs", "status"}
+STATE = {"tickets": {}, "order": [], "started": None, "push": None, "current": None}
+STAGES = ["寫測試", "規格檢查", "鎖定", "實作", "機械驗收", "審查", "完成"]
+PASS = {"done", "skipped"}
+LABELS = {"done": "完成", "skipped": "已完成過", "stop": "停止", "running": "執行中",
+          "pending": "未執行", "blocked": "規格阻塞", "dependency": "依賴未通過"}
+TICKET_ID = r"T\d+"
+
+# 子腳本輸出的關鍵字 → 階段
+MARKERS = [
+    (re.compile(r"規格檢查"), "規格檢查"),
+    (re.compile(r"第 (\d)/3 輪"), "實作"),
+    (re.compile(r"機械式驗收"), "機械驗收"),
+    (re.compile(r"審查式驗收"), "審查"),
+]
+TESTS = re.compile(r"(pass|fail)\s+\((\d+/\d+) 個測試\)")
+REPORT_MARK = "<!-- autopilot 產生，重跑會覆寫 -->"
+
+
+def write_progress():
+    PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    done = sum(1 for t in STATE["order"] if STATE["tickets"][t]["status"] in PASS)
+    total = len(STATE["order"]) or 1
+    for t in STATE["order"]:
+        info = STATE["tickets"][t]
+        status = info["status"]
+        color = {"done": "#3fb950", "skipped": "#8b949e", "stop": "#f85149", "running": "#d29922",
+                 "blocked": "#f85149", "dependency": "#d29922"}.get(status, "#30363d")
+        idx = STAGES.index(info["stage"]) if info["stage"] in STAGES else -1
+        dots = "".join(
+            f'<span class="dot" style="background:{color if i <= idx else "#30363d"}" title="{st}"></span>'
+            for i, st in enumerate(STAGES))
+        label = f"▶ {info['stage']}" if status == "running" else LABELS[status]
+        extra = info.get("round") and status == "running" and info["stage"] in ("實作", "機械驗收", "審查")
+        rows.append(
+            f"<tr><td><b>{t}</b></td><td>{dots}<div class='lab' style='color:{color}'>{label}"
+            f"{f'（第 {info['round']}/3 輪）' if extra else ''}</div></td>"
+            f"<td>{html.escape(info.get('tests') or '')}</td>"
+            f"<td>{info['secs'] / 60:.1f} 分</td></tr>")
+        if info.get("note") and status in {"stop", "blocked", "dependency"}:
+            rows.append(f"<tr><td></td><td colspan=3 class='note'>{html.escape(info['note'])}</td></tr>")
+    elapsed = (time.time() - STATE["started"]) / 60 if STATE["started"] else 0
+    refresh = "" if STATE.get("finished") else '<meta http-equiv="refresh" content="15">'
+    page = f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>autopilot 進度</title>
+<style>body{{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;margin:16px}}
+h1{{font-size:20px;margin:0 0 4px}}.sub{{color:#8b949e;font-size:13px;margin-bottom:12px}}
+.bar{{background:#30363d;border-radius:6px;height:12px;overflow:hidden;margin:8px 0 16px}}
+.bar>div{{background:#3fb950;height:100%}}table{{width:100%;border-collapse:collapse}}
+td{{padding:8px 4px;border-bottom:1px solid #21262d;font-size:14px;vertical-align:top}}
+.dot{{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:4px}}
+.lab{{font-size:12px;margin-top:4px}}.note{{color:#f85149;font-size:12px}}
+.legend{{color:#8b949e;font-size:12px;margin-top:12px}}</style></head><body>
+<h1>autopilot 進度：{done}/{len(STATE['order'])} 張</h1>
+<div class="sub">更新於 {datetime.now():%H:%M:%S}・已跑 {elapsed:.1f} 分鐘{'・push：' + STATE['push'] if STATE['push'] else ''}</div>
+<div class="bar"><div style="width:{done * 100 // total}%"></div></div>
+<table>{''.join(rows)}</table>
+<div class="legend">圓點依序：{'→'.join(STAGES)}</div></body></html>"""
+    PROGRESS.write_text(page, encoding="utf-8")
+
+
+def update(ticket, **kw):
+    info = STATE["tickets"][ticket]
+    info.update(kw)
+    if STATE["current"] == ticket and info.get("t0"):
+        info["secs"] = time.time() - info["t0"]
+    write_progress()
+
+
+def run(script, *args):
+    print(f"\n$ python scripts/{script} {' '.join(args)}", flush=True)
+    proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "scripts" / script), *args], cwd=ROOT,
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    ticket = STATE["current"]
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        if ticket is None:
+            continue
+        for pattern, stage in MARKERS:
+            m = pattern.search(line)
+            if m:
+                kw = {"stage": stage}
+                if stage == "實作":
+                    kw["round"] = int(m.group(1))
+                update(ticket, **kw)
+        m = TESTS.search(line)
+        if m:
+            update(ticket, tests=f"{m[2]}（{'通過' if m[1] == 'pass' else '未通過'}）")
+    return proc.wait()
+
+
+def record(row):
+    with open(RECORD, "a", encoding="utf-8", newline="\n") as f:
+        f.write(row + "\n")
+    git("add", "--", RECORD.relative_to(ROOT).as_posix(), cwd=ROOT)
+    git("commit", "-q", "-m", f"docs: 授權紀錄 {row.split('|')[3].strip()}",
+        "--", RECORD.relative_to(ROOT).as_posix(), cwd=ROOT)
+
+
+def has_feat_commit(ticket):
+    return bool(git("log", "--format=%h", f"--grep=^feat: {ticket} ", cwd=ROOT))
+
+
+def is_locked(ticket):
+    return git("tag", "-l", f"accept/{ticket}", cwd=ROOT) == f"accept/{ticket}"
+
+
+def preflight(tickets, cfg):
+    """驗證選定順序，批次外的依賴必須已有 feat commit。
+    批次內未完成的票必須寫依賴欄（沒有前置就寫「依賴: 無」）；已有 feat commit 的舊票缺欄視為無。"""
+    if len(set(tickets)) != len(tickets):
+        raise SystemExit("同一張 ticket 只能在里程碑清單出現一次")
+    dependencies = {}
+    for ticket in tickets:
+        if not re.fullmatch(TICKET_ID, ticket):
+            raise SystemExit(f"無效的 ticket 編號：{ticket}")
+        path = ticket_path(ticket, cfg)
+        if not path.is_file():
+            raise SystemExit(f"找不到 {path}：開場要先把 ticket 寫好")
+        header = path.read_text(encoding="utf-8").split("\n## ", 1)[0]
+        declarations = re.findall(r"^依賴[：:]([^\n]*)$", header, re.MULTILINE)
+        if len(declarations) > 1:
+            raise SystemExit(f"{ticket} 的依賴欄只能寫一行")
+        if not declarations and not has_feat_commit(ticket):
+            raise SystemExit(f"{ticket} 缺少依賴欄：在標題下寫「依賴: 無」或「依賴: T13, T14」")
+        value = declarations[0].strip() if declarations else "無"
+        refs = [] if value == "無" else re.split(r"\s*[,，]\s*", value)
+        if any(not re.fullmatch(TICKET_ID, dep) for dep in refs) or len(set(refs)) != len(refs):
+            raise SystemExit(f"{ticket} 的依賴格式有誤：請填「無」或用逗號分隔 ticket 編號")
+        for dep in refs:
+            if dep in tickets:
+                if dep not in dependencies:
+                    raise SystemExit(f"{ticket} 的依賴 {dep} 必須排在它之前，且不得循環依賴")
+            elif not ticket_path(dep, cfg).is_file() or not has_feat_commit(dep):
+                raise SystemExit(f"{ticket} 的批次外依賴 {dep} 尚未完成")
+        dependencies[ticket] = refs
+    return dependencies
+
+
+def run_ticket_pipeline(ticket, cfg):
+    """回傳 (狀態, 說明, exit code)。"""
+    if has_feat_commit(ticket):
+        return "skipped", "已有 feat commit", 0
+    test_path = f"{cfg['verify']['locked_paths'][0]}/test_{ticket.lower()}.py"
+
+    if not is_locked(ticket):
+        update(ticket, stage="寫測試")
+        if (ROOT / test_path).exists():
+            update(ticket, stage="規格檢查")
+            code = run("spec_check.py", ticket, test_path)
+        else:
+            code = run("write_acceptance.py", ticket)
+        if code == 3:
+            kept = git("log", "-1", "--format=%h", f"--grep=^test: {ticket} ", cwd=ROOT, check=False)
+            kept_note = (f"；測試與空殼的 commit {kept} 保留未還原，由使用者決定修改或還原" if kept else "")
+            return "blocked", f"鎖前規格檢查有 blocker，見 verdicts/{ticket}.spec.md{kept_note}", 3
+        if code != 0:
+            return "stop", f"寫測試或規格檢查失敗（exit {code}）", 1
+        update(ticket, stage="鎖定")
+        code = run("lock_acceptance.py", ticket, test_path)
+        if code != 0:
+            return "stop", f"鎖定失敗（exit {code}）", 1
+        record(f"| {date.today()} | {ticket} | 鎖定（autopilot 自動） | 開場授權涵蓋；規格檢查 0 blocker |")
+
+    code = run("run_ticket.py", ticket)
+    if code == 3:
+        return "stop", "鎖定後實作或審查回報規格問題，見 verdicts/ 與執行輸出", 3
+    if code != 0:
+        return "stop", f"實作驗收沒通過（exit {code}）", 1
+    return "done", "verify＋review pass，已 commit", 0
+
+
+def section(text, heading):
+    pattern = rf"^## {re.escape(heading)}[ \t]*\n(.*?)(?=^## |\Z)"
+    match = re.search(pattern, text, re.MULTILINE | re.DOTALL)
+    return match[1].strip() if match else ""
+
+
+def keep_manual(path):
+    """不是 autopilot 產生的同名報告（例如手寫的）改名保留，不覆寫。回傳改名後的路徑或 None。"""
+    if not path.exists() or path.read_text(encoding="utf-8").startswith(REPORT_MARK):
+        return None
+    n = 1
+    while True:
+        target = path.with_name(f"{path.stem}-先前{'' if n == 1 else n}{path.suffix}")
+        if not target.exists():
+            path.rename(target)
+            return target
+        n += 1
+
+
+def write_reports(milestone, cfg, elapsed):
+    reports = ROOT / "reports"
+    reports.mkdir(exist_ok=True)
+    summary = reports / f"里程碑成果-{milestone}.md"
+    decisions = reports / f"決定清單-{milestone}.md"
+    order = STATE["order"]
+    rows = STATE["tickets"]
+    passed = sum(rows[t]["status"] in PASS for t in order)
+    summary_lines = [f"# {milestone} 里程碑成果", "",
+                     f"{date.today()} · 完成 {passed}/{len(order)} 張 · 耗時 {elapsed:.1f} 秒 · push {STATE['push']}", "",
+                     "| Ticket | 結果 | 本票鎖定測試（verify.py Txx） | 耗時（秒） | 說明 |",
+                     "|---|---|---|---:|---|"]
+    previous = decisions.read_text(encoding="utf-8") if decisions.exists() else ""
+    selected = set(re.findall(r"^- \[[xX]\] (T\d+)\b", previous, re.MULTILINE))
+    kept = [k for k in (keep_manual(summary), keep_manual(decisions)) if k]
+    checklist = [f"# {milestone} 決定清單", "", "## 重跑勾選", "",
+                 "勾選後在對話確認下一批範圍。若要改動已完成的功能，另開追蹤票。", ""]
+    details = []
+    for ticket in order:
+        info = rows[ticket]
+        status = info["status"]
+        path = ticket_path(ticket, cfg)
+        link = f"[{ticket}](../{path.relative_to(ROOT).as_posix()})"
+        note = " ".join(info.get("note", "").split()).replace("|", "\\|")
+        spec = ROOT / "verdicts" / f"{ticket}.spec.md"
+        if spec.exists():
+            note += f"（[規格檢查](../verdicts/{spec.name})）"
+        tests = info.get("tests") or "未執行"
+        summary_lines.append(f"| {link} | {LABELS[status]} | {tests} | {info['secs']:.1f} | {note} |")
+        checked = "x" if ticket in selected else " "
+        hint = "" if status in PASS else f"（{LABELS[status]}）"
+        checklist.append(f"- [{checked}] {ticket}{hint}")
+        own = section(path.read_text(encoding="utf-8"), "自行決定")
+        questions = section(spec.read_text(encoding="utf-8"), "需要你回答") if spec.exists() else ""
+        details.extend([f"## {link}", "", "### 自行決定", "", own or "無紀錄。", "",
+                        "### 規格檢查參考問題", "", questions or "無紀錄。", ""])
+    summary_lines.extend([
+        "", "本票鎖定測試：`verify.py Txx` 只跑該票 `accept/Txx` 記載的測試。",
+        "跨票回歸：`run_ticket.py` 在 commit 前逐票跑其他已完成票的 `verify.py --no-write`，"
+        "有退步就不 commit。標為「完成」的票都通過了這一關。",
+        "", f"[自行決定、參考問題與重跑勾選]({decisions.name})", ""])
+    if kept:
+        summary_lines.extend(["先前非 autopilot 產生的同名報告已改名保留："
+                              + "、".join(f"[{k.name}]({k.name})" for k in kept), ""])
+    summary.write_text("\n".join([REPORT_MARK] + summary_lines), encoding="utf-8")
+    decisions.write_text("\n".join([REPORT_MARK] + checklist + [""] + details), encoding="utf-8")
+    return summary, decisions
+
+
+def execute(tickets, dependencies, cfg, push, milestone):
+    started = time.time()
+    STATE.update(started=started, order=tickets, tickets={}, push="未授權" if not push else "未執行",
+                 current=None, finished=False)
+    for ticket in tickets:
+        STATE["tickets"][ticket] = {"stage": "", "status": "pending", "secs": 0.0,
+                                    "note": "批次停止，尚未執行"}
+    write_progress()
+
+    exit_code = 0
+    for ticket in tickets:
+        waiting = [dep for dep in dependencies[ticket]
+                   if dep in STATE["tickets"] and STATE["tickets"][dep]["status"] not in PASS]
+        if waiting:
+            update(ticket, status="dependency", note=f"依賴未通過：{', '.join(waiting)}")
+            continue
+        print(f"\n################ {ticket} ################", flush=True)
+        STATE["current"] = ticket
+        update(ticket, status="running", t0=time.time(), stage="寫測試")
+        try:
+            status, note, code = run_ticket_pipeline(ticket, cfg)
+        except (OSError, SystemExit) as exc:
+            status, note, code = "stop", f"流程失敗：{exc}", 1
+        stage = "完成" if status in PASS else STATE["tickets"][ticket]["stage"]
+        update(ticket, status=status, note=note, stage=stage)
+        STATE["current"] = None
+        if status == "stop":
+            exit_code = code
+            break
+        if status == "blocked":
+            exit_code = code
+
+    if push and exit_code == 0 and all(info["status"] in PASS for info in STATE["tickets"].values()):
+        try:
+            branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=ROOT)
+            pushed = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
+            if pushed.returncode != 0:
+                STATE["push"] = f"失敗（exit {pushed.returncode}）"
+                exit_code = 1
+            else:
+                STATE["push"] = "完成"
+                record(f"| {date.today()} | {', '.join(tickets)} | push 到 {branch}（autopilot 自動） | 開場授權涵蓋；全部 ticket 通過 |")
+        except (OSError, SystemExit) as exc:
+            STATE["push"] = (f"完成，授權紀錄寫入失敗（{exc}）" if STATE["push"] == "完成"
+                             else f"失敗（{exc}）")
+            exit_code = 1
+    STATE["finished"] = True
+    write_progress()
+    summary, decisions = write_reports(milestone, cfg, time.time() - started)
+    print(f"\n里程碑成果：{summary.relative_to(ROOT)}")
+    print(f"決定清單：{decisions.relative_to(ROOT)}")
+    for ticket, info in STATE["tickets"].items():
+        print(f"  {ticket} {LABELS[info['status']]}：{info['note']}")
+    print(f"  push：{STATE['push']}")
+    return exit_code
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
+    parser.add_argument("tickets", nargs="+")
+    parser.add_argument("--milestone", help="報告名稱，預設使用 ticket 編號")
+    parser.add_argument("--push", action="store_true")
+    args = parser.parse_args()
+    milestone = args.milestone if args.milestone is not None else "-".join(args.tickets)
+    if not re.fullmatch(r"[\w-]+", milestone):
+        parser.error("里程碑名稱只能使用文字、數字、底線與連字號")
+    cfg = load_config()
+    dependencies = preflight(args.tickets, cfg)
+    dirty = flow_worktree_changes()
+    if dirty:
+        raise SystemExit("工作目錄有未 commit 的變動，請先處理：\n  " + "\n  ".join(dirty))
+
+    record(f"| {date.today()} | {', '.join(args.tickets)} | autopilot 開始 | 開場授權：自動鎖定（0 blocker 時）、"
+           f"自動 commit、{'全部通過後 push' if args.push else '不 push'} |")
+    sys.exit(execute(args.tickets, dependencies, cfg, args.push, milestone))
+
+
+if __name__ == "__main__":
+    main()

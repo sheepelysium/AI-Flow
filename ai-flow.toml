@@ -1,0 +1,47 @@
+# AI 開發流程設定。切換 agent 只要改 [roles]。
+
+[roles]
+implementer = "claude"   # claude | codex | copilot
+verifier    = "gemini"   # 必須跟 implementer 不同 family，run_agent.py 會檢查
+
+[verify]
+locked_paths     = ["acceptance"]              # 鎖定後被動到就判定不通過；第一個同時是 --confcutdir
+watch_paths      = ["scripts", "ai-flow.toml"] # 鎖定後有變動只提醒，由人確認
+pytest_config    = "acceptance/pytest.ini"     # 必須放在鎖定路徑內
+pythonpath       = [".", "src"]                # 測試 import 專案程式碼用
+timeout_seconds  = 600
+hidden_tests_dir = ""                          # 選用：專案外的隱藏測試資料夾（絕對路徑）
+
+[spec]
+ticket_path      = "tickets/{ticket}.md"
+criteria_heading = "## 驗收標準"                # 這個標題之前的內容視為「背景與目標」
+reference_docs   = ["GLOSSARY.md", "docs/adr", "tickets"]  # 規格檢查時拿來比對的既有文件，不存在就略過
+
+# 各家的指令。"{prompt}" 會被換成 prompt 內容；prompt_via = "stdin" 則改由 stdin 傳入。
+# "{schema}" 會被換成輸出格式的 JSON Schema 檔路徑；不支援這類參數的 CLI 不用寫，格式會附在 prompt 裡。
+# family 用來判斷「是不是同一家模型」。
+# implement_args：run_ticket.py 用這家當 implementer 時附加的參數（例如允許寫檔）；沒寫就不附加。
+
+[agents.claude]
+family     = "anthropic"
+cmd        = ["claude", "-p"]
+prompt_via = "stdin"
+implement_args = ["--permission-mode", "acceptEdits"]  # run_ticket.py 當 implementer 時附加：允許改檔
+
+[agents.codex]
+family     = "openai"
+cmd        = ["codex", "exec", "-"]
+prompt_via = "stdin"
+
+[agents.gemini]
+family     = "google"
+cmd        = ["agy", "-p", "{prompt}", "--model", "gemini-4-neon-medium", "--output-format", "json",
+              "--json-schema", "{schema}"]
+prompt_via = "arg"
+
+# 未驗證：寫範本的機器沒有安裝 Copilot CLI，參數請在公司用 copilot --help 確認。
+# family 請填 Copilot 實際設定使用的模型廠商；如果它底層跑的是 Claude，就填 "anthropic"。
+[agents.copilot]
+family     = "github"
+cmd        = ["copilot", "-p", "{prompt}"]
+prompt_via = "arg"
