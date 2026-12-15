@@ -22,6 +22,8 @@ python scripts/autopilot.py --help
 python scripts/autopilot.py T01 --milestone M1
 ~~~
 
+票都寫好、看過之後，也可以用 `python scripts/autopilot.py --pending --milestone M1` 一次跑完 tickets/ 裡所有還沒完成的票。
+
 進度頁在 .cache/進度.html。結束後查看 reports/ 的成果與決定清單，以及 verdicts/ 的逐票證據。開跑前會先跑已完成票的鎖定測試，沒過就不呼叫模型。規格檢查只擋在測試本身時，會自動退回 verifier 修正最多 2 次。牽涉 ticket 的正式規格阻塞，保留測試提交，交由使用者決定；重跑時不用手動刪測試。
 
 ## 目前限制

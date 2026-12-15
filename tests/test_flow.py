@@ -597,3 +597,16 @@ def test_report_test_count_ignores_other_tickets_regression_lines():
     assert autopilot.tests_note("T20: fail  (3/5 個測試)\n", "T20") == "3/5（未通過）"
     assert autopilot.tests_note("T19: pass  (12/12 個測試)\n", "T20") is None     # 跨票回歸印的是別張票
     assert autopilot.tests_note("跨票回歸通過（19 張）\n", "T20") is None
+
+
+def test_pending_adds_unfinished_tickets_in_number_order(workspace, monkeypatch):
+    root, cfg = workspace
+    for ticket in ("T10", "T2", "T9", "T11"):
+        write_ticket(root, ticket)
+    (root / "tickets" / "README.md").write_text("不是票", encoding="utf-8")
+    monkeypatch.setattr(autopilot, "has_feat_commit", lambda ticket: ticket == "T9")
+    assert autopilot.pending_tickets(cfg) == ["T2", "T10", "T11"]
+    assert autopilot.selected_tickets(["T11"], True, cfg) == ["T11", "T2", "T10"]
+    assert autopilot.selected_tickets(["T11"], False, cfg) == ["T11"]
+    monkeypatch.setattr(autopilot, "has_feat_commit", lambda ticket: True)
+    assert autopilot.selected_tickets([], True, cfg) == []

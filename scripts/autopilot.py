@@ -1,6 +1,7 @@
 """依已授權的里程碑清單執行 ticket。
 
 用法：python scripts/autopilot.py T03 T04 [--milestone M4] [--push]
+      python scripts/autopilot.py --pending [--milestone M4]   跑 tickets/ 裡所有還沒完成的票
 開跑前先跑已完成票的鎖定測試（基準回歸），環境或既有功能有問題就不開始。
 鎖前規格檢查 exit 3 只擋該票及其下游。其他失敗停止整批。
 規格檢查只擋在測試本身時，write_acceptance.py 會先退回 verifier 修正，修不好才算規格阻塞。
@@ -139,6 +140,18 @@ def has_feat_commit(ticket):
 
 def is_locked(ticket):
     return git("tag", "-l", f"accept/{ticket}", cwd=ROOT) == f"accept/{ticket}"
+
+
+def pending_tickets(cfg):
+    """tickets/ 裡還沒有 feat commit 的票，依編號由小到大。"""
+    sample = ticket_path("T0", cfg)
+    found = [p.stem for p in sample.parent.glob(f"*{sample.suffix}") if re.fullmatch(TICKET_ID, p.stem)]
+    return [t for t in sorted(found, key=lambda t: int(t[1:])) if not has_feat_commit(t)]
+
+
+def selected_tickets(named, pending, cfg):
+    """指令列列出的票在前，--pending 再補上其餘未完成的票。"""
+    return named + [t for t in (pending_tickets(cfg) if pending else []) if t not in named]
 
 
 def preflight(tickets, cfg):
@@ -372,14 +385,24 @@ def execute(tickets, dependencies, cfg, push, milestone):
 def main():
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
-    parser.add_argument("tickets", nargs="+")
+    parser.add_argument("tickets", nargs="*")
+    parser.add_argument("--pending", action="store_true",
+                        help="加上 tickets/ 裡所有還沒完成的票；授權範圍等於當下 tickets/ 的內容")
     parser.add_argument("--milestone", help="報告名稱，預設使用 ticket 編號")
     parser.add_argument("--push", action="store_true")
     args = parser.parse_args()
+    cfg = load_config()
+    args.tickets = selected_tickets(args.tickets, args.pending, cfg)
+    if not args.tickets:
+        if args.pending:
+            print("tickets/ 裡沒有未完成的票")
+            return
+        parser.error("請列出要跑的 ticket，或加 --pending")
+    if args.pending:
+        print("--pending 這次要跑：" + "、".join(args.tickets), flush=True)
     milestone = args.milestone if args.milestone is not None else "-".join(args.tickets)
     if not re.fullmatch(r"[\w-]+", milestone):
         parser.error("里程碑名稱只能使用文字、數字、底線與連字號")
-    cfg = load_config()
     dependencies = preflight(args.tickets, cfg)
     dirty = flow_worktree_changes()
     if dirty:
