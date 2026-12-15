@@ -1,12 +1,15 @@
 """依已授權的里程碑清單執行 ticket。
 
 用法：python scripts/autopilot.py T03 T04 [--milestone M4] [--push]
+開跑前先跑已完成票的鎖定測試（基準回歸），環境或既有功能有問題就不開始。
 鎖前規格檢查 exit 3 只擋該票及其下游。其他失敗停止整批。
+規格檢查只擋在測試本身時，write_acceptance.py 會先退回 verifier 修正，修不好才算規格阻塞。
 全數完成且有 --push 才推送。結果及重跑勾選寫入 reports/。
 """
 
 import argparse
 import html
+import json
 import os
 import re
 import subprocess
@@ -14,7 +17,8 @@ import sys
 import time
 from datetime import date, datetime
 
-from _flow import ROOT, flow_worktree_changes, git, load_config, ticket_path
+from _flow import (ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
+                   ticket_path)
 
 RECORD = ROOT / "docs" / "授權紀錄.md"
 PROGRESS = ROOT / ".cache" / "進度.html"
@@ -54,9 +58,10 @@ def write_progress():
             for i, st in enumerate(STAGES))
         label = f"▶ {info['stage']}" if status == "running" else LABELS[status]
         extra = info.get("round") and status == "running" and info["stage"] in ("實作", "機械驗收", "審查")
+        round_note = f"（第 {info['round']}/3 輪）" if extra else ""  # 不用巢狀同引號 f-string：Python 3.11 不支援
         rows.append(
             f"<tr><td><b>{t}</b></td><td>{dots}<div class='lab' style='color:{color}'>{label}"
-            f"{f'（第 {info['round']}/3 輪）' if extra else ''}</div></td>"
+            f"{round_note}</div></td>"
             f"<td>{html.escape(info.get('tests') or '')}</td>"
             f"<td>{info['secs'] / 60:.1f} 分</td></tr>")
         if info.get("note") and status in {"stop", "blocked", "dependency"}:
@@ -160,6 +165,41 @@ def preflight(tickets, cfg):
     return dependencies
 
 
+def pending_test_action(ticket, test_path, cfg):
+    """還沒鎖定、測試檔已經存在時，回傳 write_acceptance.py 要帶的旗標，或 "lock"、"check"。
+
+    lock     規格檢查已通過，之後 ticket 與測試都沒改：直接鎖定，不重問 verifier。
+    --fix    上次規格檢查只擋在測試本身，之後都沒改：請 verifier 依問題清單修正。
+    --force  測試是流程產生的，之後 ticket 被改過（通常是使用者回答了規格問題）：依新 ticket 重寫。
+    check    其他情況（例如手寫的測試）：只做規格檢查，不動測試。
+    """
+    spec_file = ROOT / "verdicts" / f"{ticket}.spec.json"
+    if spec_file.is_file():
+        spec = json.loads(spec_file.read_text(encoding="utf-8"))
+        if spec.get("tests") == [test_path] and spec.get("fingerprint") == spec_fingerprint(ticket, [test_path], cfg):
+            if spec["verdict"] == "pass":
+                return "lock"
+            return "--fix" if rewrite_feedback(spec) else "check"
+    last = git("log", "-1", "--format=%H %s", "--", test_path, cwd=ROOT, check=False)
+    commit, _, subject = last.partition(" ")
+    if subject.startswith(f"test: {ticket} "):
+        ticket_file = ticket_path(ticket, cfg).relative_to(ROOT).as_posix()
+        if git("diff", "--name-only", commit, "HEAD", "--", ticket_file, cwd=ROOT, check=False):
+            return "--force"
+    return "check"
+
+
+def baseline_failures():
+    """開跑前逐票跑已完成票（已鎖定且有 feat commit）的鎖定測試。回傳沒通過的票。
+
+    本機執行、不呼叫模型。這裡不過，代表環境缺套件或既有功能已經壞了；
+    繼續跑只會讓新票在跨票回歸白白用掉三輪實作。
+    """
+    tags = git("tag", "-l", "accept/*", cwd=ROOT).split()
+    finished = [t.split("/", 1)[1] for t in tags if has_feat_commit(t.split("/", 1)[1])]
+    return [t for t in finished if run("verify.py", t, "--no-write") != 0]
+
+
 def run_ticket_pipeline(ticket, cfg):
     """回傳 (狀態, 說明, exit code)。"""
     if has_feat_commit(ticket):
@@ -168,11 +208,14 @@ def run_ticket_pipeline(ticket, cfg):
 
     if not is_locked(ticket):
         update(ticket, stage="寫測試")
-        if (ROOT / test_path).exists():
+        action = pending_test_action(ticket, test_path, cfg) if (ROOT / test_path).exists() else ""
+        if action == "lock":
+            code = 0
+        elif action == "check":
             update(ticket, stage="規格檢查")
             code = run("spec_check.py", ticket, test_path)
         else:
-            code = run("write_acceptance.py", ticket)
+            code = run("write_acceptance.py", ticket, *filter(None, [action]))
         if code == 3:
             kept = git("log", "-1", "--format=%h", f"--grep=^test: {ticket} ", cwd=ROOT, check=False)
             kept_note = (f"；測試與空殼的 commit {kept} 保留未還原，由使用者決定修改或還原" if kept else "")
@@ -333,6 +376,13 @@ def main():
     dirty = flow_worktree_changes()
     if dirty:
         raise SystemExit("工作目錄有未 commit 的變動，請先處理：\n  " + "\n  ".join(dirty))
+
+    print("開跑前基準回歸：已完成票的鎖定測試", flush=True)
+    broken = baseline_failures()
+    if broken:
+        raise SystemExit("開跑前基準回歸沒過，還沒呼叫任何模型：" + "、".join(broken)
+                         + "\n先看上面的 pytest 輸出。常見原因是這台電腦缺套件（用 uv sync 後以 uv run 執行），"
+                         "或既有功能已經退步。")
 
     record(f"| {date.today()} | {', '.join(args.tickets)} | autopilot 開始 | 開場授權：自動鎖定（0 blocker 時）、"
            f"自動 commit、{'全部通過後 push' if args.push else '不 push'} |")

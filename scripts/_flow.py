@@ -194,6 +194,27 @@ def spec_fingerprint(ticket, tests, cfg):
     return digest.hexdigest()
 
 
+# 規格檢查的問題類型裡，只有這兩種是「測試寫得不對、ticket 不用改」，可以退回 verifier 重寫
+TEST_SIDE_ISSUES = {"test_vs_criterion", "untested_criterion"}
+
+
+def rewrite_feedback(spec):
+    """規格檢查沒過、而且問題全在測試本身時，回傳要交給 verifier 的修正清單；其他情況回傳空字串。
+
+    spec 是 verdicts/<ticket>.spec.json 的內容。只要有任何一個 blocker 牽涉 ticket
+    （目標與標準矛盾、標準互相矛盾、與既有文件衝突、與盲寫例子不同），就必須由使用者決定，不能自動重寫。
+    """
+    blockers = [i for i in spec["issues"] if i["severity"] == "blocker"]
+    untested = [e["criterion"] for e in spec["examples"] if not e["test"].strip()]
+    if spec["verdict"] == "pass" or not spec["examples"] or not (blockers or untested):
+        return ""
+    if any(i["type"] not in TEST_SIDE_ISSUES for i in blockers):
+        return ""
+    lines = [f"- （{i['where']}）{i['detail']}\n  - 建議：{i['suggestion']}" for i in blockers]
+    lines += [f"- 這條驗收標準沒有任何測試在檢查：{criterion}" for criterion in untested]
+    return "\n".join(lines)
+
+
 def extract_json(text):
     """從 agent 的輸出取出 JSON 物件。有些 CLI（例如 agy）會把結果包在 structured_output 裡。"""
     try:

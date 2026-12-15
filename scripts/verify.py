@@ -144,6 +144,9 @@ def main():
     print(f"{ticket}: {result['verdict']}  ({counts['tests']}/{lock['expected']} 個測試)")
     for reason in reasons:
         print(f"  - {reason}")
+    if exit_code not in (0, 1):
+        # 不是測試失敗，而是 pytest 沒跑起來（缺套件、語法錯誤、逾時）：把原因印出來，不要只留一個 exit code
+        print("  pytest 沒有正常執行，輸出結尾：\n" + "\n".join("    " + line for line in output[-1500:].splitlines()))
     if watch_changed:
         print(f"  ! 鎖定後流程腳本有變動，請人工確認：{', '.join(watch_changed)}")
     sys.exit(1 if reasons else 0)

@@ -410,3 +410,183 @@ def test_regression_runs_other_finished_locks_without_writing_verdicts(monkeypat
     finished.discard("T02")
     calls.clear()
     assert run_ticket.run_regression("T05") == ""
+
+
+# ---- 規格檢查只擋在測試本身時，退回 verifier 修正，不停下來等人 ----
+
+def issue(kind, severity="blocker"):
+    return {"type": kind, "severity": severity, "where": "acceptance/test_t16.py:10",
+            "detail": f"{kind} 的說明", "suggestion": "補上斷言"}
+
+
+def spec_record(issues, verdict="fail", examples=None, fingerprint="fp"):
+    return {"ticket": "T16", "verdict": verdict, "issues": issues, "tests": ["acceptance/test_t16.py"],
+            "fingerprint": fingerprint, "blind": {"examples": [], "open_questions": []},
+            "examples": [{"criterion": "1. 第一條", "test": "test_c1_a"}] if examples is None else examples}
+
+
+def test_only_test_side_blockers_go_back_to_verifier():
+    assert "test_vs_criterion 的說明" in _flow.rewrite_feedback(spec_record([issue("test_vs_criterion")]))
+    assert "補上斷言" in _flow.rewrite_feedback(spec_record([issue("untested_criterion")]))
+    # 待回答的問題不擋；例子表有標準沒對到測試也算測試的問題
+    with_question = spec_record([issue("test_vs_criterion"), issue("ambiguous", "question")])
+    assert "ambiguous" not in _flow.rewrite_feedback(with_question)
+    untested = spec_record([], examples=[{"criterion": "2. 第二條", "test": " "}])
+    assert "2. 第二條" in _flow.rewrite_feedback(untested)
+    # 只要有一個 blocker 牽涉 ticket，就整張交給使用者
+    for kind in ("goal_vs_criterion", "criterion_vs_criterion", "doc_conflict", "blind_mismatch"):
+        assert _flow.rewrite_feedback(spec_record([issue("test_vs_criterion"), issue(kind)])) == ""
+    assert _flow.rewrite_feedback(spec_record([], verdict="pass")) == ""
+    assert _flow.rewrite_feedback(spec_record([])) == ""               # verifier 判 fail 卻沒列 blocker
+    assert _flow.rewrite_feedback(spec_record([issue("test_vs_criterion")], examples=[])) == ""
+
+
+FAILING_TESTS = ("from feature import result\n\ndef test_c1_a():\n    assert result(1) == 'a'\n"
+                 "\ndef test_c2_b():\n    assert result(2) == 'b'\n")
+
+
+def rewrite_fixture(root, cfg, monkeypatch, spec_results, argv):
+    """write_acceptance.main() 真的跑機械檢查；verifier、git 與規格檢查用替身。
+
+    spec_results 是每次規格檢查留下的 (exit code, 問題清單)。
+    """
+    write_ticket(root, "T16")
+    prepare_pytest_files(root)
+    (root / "prompts").mkdir()
+    (root / "prompts" / "write_acceptance.md").write_text("fixture", encoding="utf-8")
+    (root / "feature.py").write_text(STUB, encoding="utf-8")
+
+    def copy(target):
+        prepare_pytest_files(target)
+        (target / "feature.py").write_text(STUB, encoding="utf-8")
+
+    verifier = Mock(return_value={"ticket": "T16", "test_code": FAILING_TESTS, "shells": []})
+    commits = []
+
+    def fake_git(*args, **_):
+        if args[0] == "commit":
+            commits.append(args[args.index("-m") + 1])
+        return "changed" if args[0] == "diff" else ""
+
+    pending = list(spec_results)
+
+    def fake_spec_check(*_, **__):
+        code, issues = pending.pop(0)
+        record = spec_record(issues, verdict="pass" if code == 0 else "fail")
+        (root / "verdicts" / "T16.spec.json").write_text(
+            write_acceptance.json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        return code
+
+    monkeypatch.setattr(write_acceptance, "ROOT", root)
+    monkeypatch.setattr(write_acceptance, "load_config", lambda: cfg)
+    monkeypatch.setattr(write_acceptance, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(write_acceptance, "git", fake_git)
+    monkeypatch.setattr(write_acceptance, "ask_agent", verifier)
+    monkeypatch.setattr(write_acceptance, "copy_worktree", copy)
+    monkeypatch.setattr(write_acceptance, "spec_fingerprint", lambda *_: "fp")
+    monkeypatch.setattr(write_acceptance, "run_spec_check", fake_spec_check)
+    blind = Mock(return_value={"examples": [], "open_questions": []})
+    monkeypatch.setattr(spec_check, "run_blind", blind)
+    monkeypatch.setattr(sys, "argv", ["write_acceptance.py", "T16", *argv])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    return verifier, commits, blind
+
+
+def run_write_acceptance():
+    with pytest.raises(SystemExit) as exc:
+        write_acceptance.main()
+    return exc.value.code
+
+
+def test_test_side_blocker_is_rewritten_by_verifier_then_passes(workspace, monkeypatch):
+    root, cfg = workspace
+    verifier, commits, blind = rewrite_fixture(
+        root, cfg, monkeypatch, [(3, [issue("test_vs_criterion")]), (0, [])], [])
+    assert run_write_acceptance() == 0
+    assert verifier.call_count == 2
+    first, second = (call.args[1] for call in verifier.call_args_list)
+    assert "規格檢查退回的問題" not in first
+    assert "test_vs_criterion 的說明" in second and "其他測試函式原樣保留" in second
+    assert commits == ["test: T16 驗收測試與空殼", "test: T16 驗收測試依規格檢查修正（第 1 次）"]
+    blind.assert_called_once()  # ticket 沒變，盲寫不重跑
+
+
+def test_ticket_side_blocker_is_not_retried(workspace, monkeypatch):
+    root, cfg = workspace
+    verifier, commits, _ = rewrite_fixture(root, cfg, monkeypatch, [(3, [issue("goal_vs_criterion")])], [])
+    assert run_write_acceptance() == 3
+    assert verifier.call_count == 1 and len(commits) == 1
+
+
+def test_rewrites_stop_at_limit_and_hand_over_to_user(workspace, monkeypatch):
+    root, cfg = workspace
+    still_bad = (3, [issue("test_vs_criterion")])
+    verifier, _, _ = rewrite_fixture(root, cfg, monkeypatch, [still_bad] * 5, [])
+    assert run_write_acceptance() == 3
+    assert verifier.call_count == 1 + write_acceptance.MAX_REWRITES
+
+
+def test_fix_resumes_from_saved_spec_check_without_new_blind(workspace, monkeypatch):
+    root, cfg = workspace
+    verifier, commits, blind = rewrite_fixture(root, cfg, monkeypatch, [(0, [])], ["--fix"])
+    (root / "acceptance" / "test_t16.py").write_text("# 上一版\n", encoding="utf-8")
+    saved = root / "verdicts" / "T16.spec.json"
+    saved.write_text(write_acceptance.json.dumps(spec_record([issue("goal_vs_criterion")])), encoding="utf-8")
+    with pytest.raises(SystemExit, match="要由使用者決定"):
+        write_acceptance.main()
+    verifier.assert_not_called()
+    saved.write_text(write_acceptance.json.dumps(spec_record([issue("untested_criterion")])), encoding="utf-8")
+    assert run_write_acceptance() == 0
+    assert "untested_criterion 的說明" in verifier.call_args.args[1]
+    assert commits == ["test: T16 驗收測試依規格檢查修正（第 1 次）"]
+    blind.assert_not_called()
+
+
+def test_autopilot_picks_resume_action_for_existing_unlocked_test(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T16")
+    test_path = "acceptance/test_t16.py"
+    saved = root / "verdicts" / "T16.spec.json"
+    log = Mock(return_value="abc123 feat: 手寫測試")
+    monkeypatch.setattr(autopilot, "git", log)
+    monkeypatch.setattr(autopilot, "spec_fingerprint", lambda *_: "fp")
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "check"      # 沒做過規格檢查、不是流程產生
+    saved.write_text(autopilot.json.dumps(spec_record([], verdict="pass")), encoding="utf-8")
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "lock"
+    saved.write_text(autopilot.json.dumps(spec_record([issue("test_vs_criterion")])), encoding="utf-8")
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "--fix"
+    saved.write_text(autopilot.json.dumps(spec_record([issue("goal_vs_criterion")])), encoding="utf-8")
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
+    # 檢查之後有人改過：流程產生的測試而且 ticket 變了才重寫，否則只重新檢查
+    saved.write_text(autopilot.json.dumps(spec_record([], fingerprint="舊的")), encoding="utf-8")
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
+    log.side_effect = lambda *args, **_: "abc123 test: T16 驗收測試與空殼" if args[0] == "log" else "tickets/T16.md"
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "--force"
+    log.side_effect = lambda *args, **_: "abc123 test: T16 驗收測試與空殼" if args[0] == "log" else ""
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
+
+    monkeypatch.setattr(autopilot, "update", Mock())
+    monkeypatch.setattr(autopilot, "has_feat_commit", Mock(return_value=False))
+    monkeypatch.setattr(autopilot, "is_locked", Mock(return_value=False))
+    monkeypatch.setattr(autopilot, "record", Mock())
+    (root / "acceptance").mkdir()
+    (root / test_path).write_text("# 測試\n", encoding="utf-8")
+    for action, first_call in [("--fix", ("write_acceptance.py", "T16", "--fix")),
+                               ("--force", ("write_acceptance.py", "T16", "--force")),
+                               ("check", ("spec_check.py", "T16", test_path)),
+                               ("lock", ("lock_acceptance.py", "T16", test_path))]:
+        runner = Mock(return_value=0)
+        monkeypatch.setattr(autopilot, "run", runner)
+        monkeypatch.setattr(autopilot, "pending_test_action", lambda *_, action=action: action)
+        assert autopilot.run_ticket_pipeline("T16", cfg)[0] == "done"
+        assert runner.call_args_list[0].args == first_call
+
+
+def test_baseline_regression_lists_finished_tickets_that_fail(monkeypatch):
+    monkeypatch.setattr(autopilot, "git", Mock(return_value="accept/T01\naccept/T02\naccept/T03"))
+    monkeypatch.setattr(autopilot, "has_feat_commit", lambda ticket: ticket != "T03")  # T03 鎖了還沒完成
+    runner = Mock(side_effect=lambda _, ticket, flag: 1 if ticket == "T02" else 0)
+    monkeypatch.setattr(autopilot, "run", runner)
+    assert autopilot.baseline_failures() == ["T02"]
+    assert [call.args for call in runner.call_args_list] == [
+        ("verify.py", "T01", "--no-write"), ("verify.py", "T02", "--no-write")]
