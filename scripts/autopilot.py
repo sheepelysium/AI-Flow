@@ -38,7 +38,7 @@ MARKERS = [
     (re.compile(r"機械式驗收"), "機械驗收"),
     (re.compile(r"審查式驗收"), "審查"),
 ]
-TESTS = re.compile(r"(pass|fail)\s+\((\d+/\d+) 個測試\)")
+TESTS = re.compile(r"^(T\d+): (pass|fail)\s+\((\d+/\d+) 個測試\)")
 REPORT_MARK = "<!-- autopilot 產生，重跑會覆寫 -->"
 
 
@@ -94,6 +94,14 @@ def update(ticket, **kw):
     write_progress()
 
 
+def tests_note(line, ticket):
+    """verify.py 的結果行轉成成果頁的測試數。跨票回歸印出的是別張票的結果，不算這張票的。"""
+    m = TESTS.search(line)
+    if m and m[1] == ticket:
+        return f"{m[3]}（{'通過' if m[2] == 'pass' else '未通過'}）"
+    return None
+
+
 def run(script, *args):
     print(f"\n$ python scripts/{script} {' '.join(args)}", flush=True)
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "scripts" / script), *args], cwd=ROOT,
@@ -111,9 +119,9 @@ def run(script, *args):
                 if stage == "實作":
                     kw["round"] = int(m.group(1))
                 update(ticket, **kw)
-        m = TESTS.search(line)
-        if m:
-            update(ticket, tests=f"{m[2]}（{'通過' if m[1] == 'pass' else '未通過'}）")
+        note = tests_note(line, ticket)
+        if note:
+            update(ticket, tests=note)
     return proc.wait()
 
 

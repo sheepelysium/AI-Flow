@@ -590,3 +590,10 @@ def test_baseline_regression_lists_finished_tickets_that_fail(monkeypatch):
     assert autopilot.baseline_failures() == ["T02"]
     assert [call.args for call in runner.call_args_list] == [
         ("verify.py", "T01", "--no-write"), ("verify.py", "T02", "--no-write")]
+
+
+def test_report_test_count_ignores_other_tickets_regression_lines():
+    assert autopilot.tests_note("T20: pass  (5/5 個測試)\n", "T20") == "5/5（通過）"
+    assert autopilot.tests_note("T20: fail  (3/5 個測試)\n", "T20") == "3/5（未通過）"
+    assert autopilot.tests_note("T19: pass  (12/12 個測試)\n", "T20") is None     # 跨票回歸印的是別張票
+    assert autopilot.tests_note("跨票回歸通過（19 張）\n", "T20") is None
