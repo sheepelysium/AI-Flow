@@ -26,7 +26,16 @@ def git(*args, cwd=None, check=True) -> str:
     return git_bytes(*args, cwd=cwd, check=check).decode("utf-8", "replace").strip()
 
 
-ROOT = Path(git("rev-parse", "--show-toplevel"))
+def _find_root() -> Path:
+    """專案根目錄：在 git repo 裡用 git 的 toplevel；不在 repo 裡（例如 verify.py 的暫存沙箱只複製檔案、
+    沒有 .git）時退回腳本所在專案目錄，讓 import 本模組不會中斷。真正要用 git 的指令仍會照常報錯。"""
+    result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True)
+    if result.returncode == 0:
+        return Path(result.stdout.decode("utf-8", "replace").strip())
+    return Path(__file__).resolve().parents[1]
+
+
+ROOT = _find_root()
 
 
 def flow_worktree_changes():
