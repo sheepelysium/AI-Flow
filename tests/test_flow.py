@@ -637,3 +637,35 @@ def test_agent_probe_reports_each_unusable_cli(workspace, monkeypatch):
 
     replies.update(implementer=(0, token), verifier="timeout")
     assert [name for name, _ in autopilot.agent_failures(cfg)] == ["verifier（gemini）"]
+
+
+def test_reports_flag_open_spec_questions_and_show_assumptions(workspace):
+    root, cfg = workspace
+    for ticket in ("T01", "T02", "T03"):
+        write_ticket(root, ticket)
+    with open(root / "tickets" / "T01.md", "a", encoding="utf-8") as f:
+        f.write("\n## assumptions\n\n- 快取壞掉時重算。\n")
+    with open(root / "tickets" / "T02.md", "a", encoding="utf-8") as f:
+        f.write("\n## assumptions\n\n（實作的 agent 遇到歧義時填）\n")
+    questions = "## 需要你回答\n\n- 問題甲\n  - 建議：補一句\n- 問題乙\n\n## 例子表\n"
+    for ticket in ("T01", "T02"):
+        (root / "verdicts" / f"{ticket}.spec.md").write_text(questions, encoding="utf-8")
+    (root / "verdicts" / "T03.spec.md").write_text("## 需要你回答\n\n\n## 例子表\n", encoding="utf-8")
+    autopilot.STATE.update(order=["T01", "T02", "T03"], push="未授權", tickets={
+        t: {"status": "done", "stage": "完成", "secs": 1.0, "tests": "2/2（通過）"} for t in ("T01", "T02", "T03")})
+    summary, decisions = autopilot.write_reports("M4", cfg, elapsed=1)
+    report = summary.read_text(encoding="utf-8")
+    checklist = decisions.read_text(encoding="utf-8")
+    assert "待你過目：T01（2 個待回答問題）、T02（2 個待回答問題）" in report   # 子項目「建議」不算問題
+    assert "T03（" not in report
+    assert "- [ ] T01 的待回答問題（2 個）已過目" in checklist
+    assert checklist.index("## 待回答問題過目") < checklist.index("## 重跑勾選") < checklist.index("- [ ] T01\n")
+    assert "- 快取壞掉時重算。" in checklist                                 # 問題旁邊看得到實作的做法
+    assert "實作沒有在 ticket 的 assumptions 記下做法。" in checklist          # 只有範本提示文字算沒填
+    decisions.write_text(checklist.replace("- [ ] T01 的待回答", "- [x] T01 的待回答")
+                         .replace("- [ ] T02\n", "- [x] T02\n"), encoding="utf-8")
+    autopilot.write_reports("M4", cfg, elapsed=1)
+    again = decisions.read_text(encoding="utf-8")
+    assert "- [x] T01 的待回答問題（2 個）已過目" in again                     # 重跑報告不洗掉勾選
+    assert "- [ ] T02 的待回答問題（2 個）已過目" in again
+    assert "- [x] T02\n" in again and "- [ ] T01\n" in again                 # 重跑勾選互不影響

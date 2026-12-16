@@ -298,6 +298,17 @@ def section(text, heading):
     return match[1].strip() if match else ""
 
 
+def bullet_count(text):
+    """Markdown 段落裡頂層清單項目的數量。"""
+    return len(re.findall(r"^- ", text, re.MULTILINE))
+
+
+def assumptions_of(ticket_text):
+    """ticket 的 assumptions 段落；還是範本的提示文字（以「（」開頭）時視為沒有填。"""
+    text = section(ticket_text, "assumptions")
+    return "" if text.startswith("（") else text
+
+
 def keep_manual(path):
     """不是 autopilot 產生的同名報告（例如手寫的）改名保留，不覆寫。回傳改名後的路徑或 None。"""
     if not path.exists() or path.read_text(encoding="utf-8").startswith(REPORT_MARK):
@@ -324,11 +335,14 @@ def write_reports(milestone, cfg, elapsed):
                      "| Ticket | 結果 | 本票鎖定測試（verify.py Txx） | 耗時（秒） | 說明 |",
                      "|---|---|---|---:|---|"]
     previous = decisions.read_text(encoding="utf-8") if decisions.exists() else ""
-    selected = set(re.findall(r"^- \[[xX]\] (T\d+)\b", previous, re.MULTILINE))
+    selected = set(re.findall(r"^- \[[xX]\] (T\d+)$|^- \[[xX]\] (T\d+)（", previous, re.MULTILINE))
+    selected = {a or b for a, b in selected}
+    reviewed = set(re.findall(r"^- \[[xX]\] (T\d+) 的待回答問題", previous, re.MULTILINE))
     kept = [k for k in (keep_manual(summary), keep_manual(decisions)) if k]
     checklist = [f"# {milestone} 決定清單", "", "## 重跑勾選", "",
                  "勾選後在對話確認下一批範圍。若要改動已完成的功能，另開追蹤票。", ""]
     details = []
+    pending = []  # (ticket, 待回答問題數)：做完了，但留下要使用者過目的問題
     for ticket in order:
         info = rows[ticket]
         status = info["status"]
@@ -338,15 +352,29 @@ def write_reports(milestone, cfg, elapsed):
         spec = ROOT / "verdicts" / f"{ticket}.spec.md"
         if spec.exists():
             note += f"（[規格檢查](../verdicts/{spec.name})）"
+        ticket_text = path.read_text(encoding="utf-8")
+        questions = section(spec.read_text(encoding="utf-8"), "需要你回答") if spec.exists() else ""
+        if status == "done" and bullet_count(questions):
+            pending.append((ticket, bullet_count(questions)))
+            note += f" · {bullet_count(questions)} 個待回答問題，實作已自行假設，待你過目"
         tests = info.get("tests") or "未執行"
         summary_lines.append(f"| {link} | {LABELS[status]} | {tests} | {info['secs']:.1f} | {note} |")
         checked = "x" if ticket in selected else " "
         hint = "" if status in PASS else f"（{LABELS[status]}）"
         checklist.append(f"- [{checked}] {ticket}{hint}")
-        own = section(path.read_text(encoding="utf-8"), "自行決定")
-        questions = section(spec.read_text(encoding="utf-8"), "需要你回答") if spec.exists() else ""
+        own = section(ticket_text, "自行決定")
         details.extend([f"## {link}", "", "### 自行決定", "", own or "無紀錄。", "",
                         "### 規格檢查參考問題", "", questions or "無紀錄。", ""])
+        if questions:
+            details.extend(["### 實作採用的假設", "",
+                            assumptions_of(ticket_text) or "實作沒有在 ticket 的 assumptions 記下做法。", ""])
+    if pending:
+        summary_lines[3:3] = ["待你過目：" + "、".join(f"{t}（{n} 個待回答問題）" for t, n in pending)
+                              + "。規格檢查沒有擋下這些問題，實作已自行選了做法，"
+                              f"請到[決定清單]({decisions.name})對照問題與實作假設。", ""]
+        checklist[2:2] = ["## 待回答問題過目", "",
+                          "看過問題與下方的「實作採用的假設」後勾選。不同意實作的做法時，另開追蹤票。", ""] + [
+            f"- [{'x' if t in reviewed else ' '}] {t} 的待回答問題（{n} 個）已過目" for t, n in pending] + [""]
     summary_lines.extend([
         "", "本票鎖定測試：`verify.py Txx` 只跑該票 `accept/Txx` 記載的測試。",
         "跨票回歸：`run_ticket.py` 在 commit 前逐票跑其他已完成票的 `verify.py --no-write`，"
