@@ -16,7 +16,7 @@
 
 不想逐張列票號時用 `autopilot.py --pending`：它會跑 `tickets/` 裡所有還沒有 `feat` commit 的票（依編號排序，可以和指定的票號並用），開跑時印出這次的清單並記進授權紀錄。使用者同意 `--pending` 等於授權當下 `tickets/` 裡所有未完成的票，所以同意之前票都要先寫好、看過。
 
-流程腳本要在裝好專案相依套件的環境執行（需要 Python 3.11 以上；用 uv 的專案寫成 `uv run python scripts/...`）。開跑前的基準回歸沒過就不開始，也不呼叫模型：這代表環境缺套件或既有功能已經壞了。
+流程腳本要在裝好專案相依套件的環境執行（需要 Python 3.11 以上；用 uv 的專案寫成 `uv run python scripts/...`）。開跑前的基準回歸沒過就不開始，也不呼叫模型：這代表環境缺套件或既有功能已經壞了。基準回歸通過後，會各送一個短 prompt 給 implementer 與 verifier，任一邊的 CLI 失敗（常見是登入過期或額度用完）也不開始。
 
 規格檢查的 blocker 分兩種。只牽涉測試本身的（`test_vs_criterion` 測試與標準不一致、`untested_criterion` 標準沒有測試），`write_acceptance.py` 會把問題清單退回 verifier 修正測試再重新檢查，最多 2 次，ticket 不動。牽涉 ticket 的 blocker（目標與標準矛盾、標準互相矛盾、與既有文件衝突、與盲寫例子不同），或 verifier 修 2 次仍未通過，才算規格阻塞。
 

@@ -2,7 +2,8 @@
 
 用法：python scripts/autopilot.py T03 T04 [--milestone M4] [--push]
       python scripts/autopilot.py --pending [--milestone M4]   跑 tickets/ 裡所有還沒完成的票
-開跑前先跑已完成票的鎖定測試（基準回歸），環境或既有功能有問題就不開始。
+開跑前先跑已完成票的鎖定測試（基準回歸），再各送一個短 prompt 確認 implementer 與 verifier 的 CLI 能用；
+環境、既有功能或模型登入有問題就不開始。
 鎖前規格檢查 exit 3 只擋該票及其下游。其他失敗停止整批。
 規格檢查只擋在測試本身時，write_acceptance.py 會先退回 verifier 修正，修不好才算規格阻塞。
 全數完成且有 --push 才推送。結果及重跑勾選寫入 reports/。
@@ -15,8 +16,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime
+from pathlib import Path
 
 from _flow import (ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
                    ticket_path)
@@ -221,6 +224,38 @@ def baseline_failures():
     return [t for t in finished if run("verify.py", t, "--no-write") != 0]
 
 
+PROBE_TOKEN = "AIFLOW-PROBE-OK"
+PROBE_TIMEOUT = 180
+
+
+def agent_failures(cfg):
+    """開跑前各送一個短 prompt 給 implementer 與 verifier，回傳 [(角色, 原因)]；都正常時回傳空清單。
+
+    登入過期、額度用完、CLI 沒裝，都會在這裡先被擋下，不會等到寫測試或實作到一半才失敗。
+    只檢查回覆裡有沒有指定的字串，不要求格式，所以把結果包成 JSON 的 CLI 也能通過。
+    """
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        prompt_file = Path(tmp) / "probe.md"
+        prompt_file.write_text(f"這是連線測試，不需要讀任何檔案。請只回覆這一串字：{PROBE_TOKEN}", encoding="utf-8")
+        for role in ("implementer", "verifier"):
+            name = f"{role}（{cfg['roles'][role]}）"
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts" / "run_agent.py"), role, str(prompt_file)],
+                    cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+                    stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                failures.append((name, f"{PROBE_TIMEOUT} 秒內沒有回應"))
+                continue
+            output = (result.stdout or "") + (result.stderr or "")
+            if result.returncode != 0:
+                failures.append((name, f"exit {result.returncode}：{output.strip()[-500:]}"))
+            elif PROBE_TOKEN not in output:
+                failures.append((name, f"回覆裡沒有 {PROBE_TOKEN}：{output.strip()[-500:]}"))
+    return failures
+
+
 def run_ticket_pipeline(ticket, cfg):
     """回傳 (狀態, 說明, exit code)。"""
     if has_feat_commit(ticket):
@@ -414,6 +449,13 @@ def main():
         raise SystemExit("開跑前基準回歸沒過，還沒呼叫任何模型：" + "、".join(broken)
                          + "\n先看上面的 pytest 輸出。常見原因是這台電腦缺套件（用 uv sync 後以 uv run 執行），"
                          "或既有功能已經退步。")
+
+    print("開跑前檢查：implementer 與 verifier 的 CLI 能不能用", flush=True)
+    unavailable = agent_failures(cfg)
+    if unavailable:
+        raise SystemExit("模型 CLI 無法使用，還沒開始任何 ticket：\n"
+                         + "\n".join(f"- {name}：{reason}" for name, reason in unavailable)
+                         + "\n常見原因是登入過期（重新執行該 CLI 的登入指令）或額度用完。")
 
     record(f"| {date.today()} | {', '.join(args.tickets)} | autopilot 開始 | 開場授權：自動鎖定（0 blocker 時）、"
            f"自動 commit、{'全部通過後 push' if args.push else '不 push'} |")

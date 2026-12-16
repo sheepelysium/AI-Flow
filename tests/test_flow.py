@@ -610,3 +610,30 @@ def test_pending_adds_unfinished_tickets_in_number_order(workspace, monkeypatch)
     assert autopilot.selected_tickets(["T11"], False, cfg) == ["T11"]
     monkeypatch.setattr(autopilot, "has_feat_commit", lambda ticket: True)
     assert autopilot.selected_tickets([], True, cfg) == []
+
+
+def test_agent_probe_reports_each_unusable_cli(workspace, monkeypatch):
+    root, cfg = workspace
+    cfg["roles"] = {"implementer": "claude", "verifier": "gemini"}
+    replies = {}
+
+    def fake_run(cmd, **kwargs):
+        role = cmd[2]
+        if replies[role] == "timeout":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        code, out = replies[role]
+        return subprocess.CompletedProcess(cmd, code, stdout=out, stderr="")
+
+    monkeypatch.setattr(autopilot.subprocess, "run", fake_run)
+    token = autopilot.PROBE_TOKEN
+    replies.update(implementer=(0, f"{token}\n"), verifier=(0, '{"response": "%s"}' % token))
+    assert autopilot.agent_failures(cfg) == []                    # 包成 JSON 也算通過
+
+    replies.update(implementer=(1, "Failed to authenticate: login expired"), verifier=(0, "好"))
+    failures = autopilot.agent_failures(cfg)
+    assert [name for name, _ in failures] == ["implementer（claude）", "verifier（gemini）"]
+    assert "Failed to authenticate" in failures[0][1]             # 原因要看得出是登入問題
+    assert token in failures[1][1]                                # 回了話但不是要的字串
+
+    replies.update(implementer=(0, token), verifier="timeout")
+    assert [name for name, _ in autopilot.agent_failures(cfg)] == ["verifier（gemini）"]
