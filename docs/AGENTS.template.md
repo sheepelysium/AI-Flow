@@ -24,6 +24,8 @@
 
 規格阻塞（鎖前規格檢查 exit 3，或鎖定後實作、審查回報規格問題）與三輪驗收未通過，只擋這張票：直接與間接依賴它的票跳過，獨立票繼續。被擋的票已 commit 的測試與空殼保留不還原，成果頁會列出該 commit，由使用者決定修改或還原。鎖定後才被擋的票，工作區的改動會存到 `wip/<ticket>` 分支再還原工作區，成果頁會註明，批次結束後由使用者處理。鎖定失敗與其他腳本錯誤停止整批。規格阻塞與鎖後規格問題交使用者決定，agent 不得自己修 ticket、驗收測試或實作來繞過，也不得重試規格問題。上一段的自動修正（修測試與修驗收標準）只由流程腳本交給 verifier 做，實作 agent 與主對話的 agent 都不得代勞。
 
+精簡版流程（試用中）：`uv run python scripts/lite.py T03`。`[roles]` 的 `checker`（預設 Codex，必須和 implementer 不同家）只讀 ticket 與既有規則做動工前規格檢查，有 blocker 就停（exit 3）、不動工，交給使用者決定，agent 不得自己改 ticket 繞過。沒有 blocker 才用 `claude -p "/goal ..."` 實作，實作 agent 自己寫測試，不另寫、不鎖定驗收測試。做完只檢查鎖定路徑沒被改、已完成票的鎖定測試與 `tests/` 都通過：通過就 commit `feat: T03 標題`（exit 0），沒過就不 commit、改動留在工作區（exit 1）。lite.py 不 push。報告在 `reports/lite-T03.md`，含 /goal 最後的回覆，裡面有「需要:」的要交給使用者過目。用精簡版完成的票沒有 `accept/` tag，`verify.py` 的跨票回歸不會檢查它；它寫在 `tests/` 的測試會在之後每次 `lite.py` 的檢查裡一起跑。
+
 ## 動工與驗收
 
 - 實作 agent 動工前，在票的「理解」用自己的話複述目標及問題。對未決、可逆的細節採保守做法並記在 `assumptions`。
