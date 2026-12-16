@@ -4,7 +4,7 @@
       python scripts/autopilot.py --pending [--milestone M4]   跑 tickets/ 裡所有還沒完成的票
 開跑前先跑已完成票的鎖定測試（基準回歸），再各送一個短 prompt 確認 implementer 與 verifier 的 CLI 能用；
 環境、既有功能或模型登入有問題就不開始。
-鎖前規格檢查 exit 3 只擋該票及其下游。其他失敗停止整批。
+規格阻塞（鎖前或鎖後）與三輪實作未通過只擋該票及其下游，未通過的改動存到 wip/<ticket> 分支；其他失敗停止整批。
 規格檢查只擋在測試本身時，write_acceptance.py 會先退回 verifier 修正，修不好才算規格阻塞。
 全數完成且有 --push 才推送。結果及重跑勾選寫入 reports/。
 """
@@ -32,7 +32,8 @@ STATE = {"tickets": {}, "order": [], "started": None, "push": None, "current": N
 STAGES = ["寫測試", "規格檢查", "鎖定", "實作", "機械驗收", "審查", "完成"]
 PASS = {"done", "skipped"}
 LABELS = {"done": "完成", "skipped": "已完成過", "stop": "停止", "running": "執行中",
-          "pending": "未執行", "blocked": "規格阻塞", "dependency": "依賴未通過"}
+          "pending": "未執行", "blocked": "規格阻塞", "failed": "驗收未通過", "dependency": "依賴未通過"}
+BLOCKING = {"blocked", "failed"}  # 只擋這張票和依賴它的票，其他票照跑
 TICKET_ID = r"T\d+"
 
 # 子腳本輸出的關鍵字 → 階段
@@ -55,7 +56,7 @@ def write_progress():
         info = STATE["tickets"][t]
         status = info["status"]
         color = {"done": "#3fb950", "skipped": "#8b949e", "stop": "#f85149", "running": "#d29922",
-                 "blocked": "#f85149", "dependency": "#d29922"}.get(status, "#30363d")
+                 "blocked": "#f85149", "failed": "#f85149", "dependency": "#d29922"}.get(status, "#30363d")
         idx = STAGES.index(info["stage"]) if info["stage"] in STAGES else -1
         dots = "".join(
             f'<span class="dot" style="background:{color if i <= idx else "#30363d"}" title="{st}"></span>'
@@ -68,7 +69,7 @@ def write_progress():
             f"{round_note}</div></td>"
             f"<td>{html.escape(info.get('tests') or '')}</td>"
             f"<td>{info['secs'] / 60:.1f} 分</td></tr>")
-        if info.get("note") and status in {"stop", "blocked", "dependency"}:
+        if info.get("note") and status in {"stop", "blocked", "failed", "dependency"}:
             rows.append(f"<tr><td></td><td colspan=3 class='note'>{html.escape(info['note'])}</td></tr>")
     elapsed = (time.time() - STATE["started"]) / 60 if STATE["started"] else 0
     refresh = "" if STATE.get("finished") else '<meta http-equiv="refresh" content="15">'
@@ -256,6 +257,35 @@ def agent_failures(cfg):
     return failures
 
 
+def shelve_attempt(ticket):
+    """把未通過的票留在工作區的改動存成 wip/<ticket> 分支，再把工作區還原成 HEAD，下一張票才能開始。
+
+    run_ticket.py 開始前已確認工作區乾淨，所以這時的改動都來自這張票的實作。
+    用暫存 index 建 commit，不切換分支、不動目前的 index；verdicts/ 與流程報告不算改動，留在原地。
+    """
+    paths = flow_worktree_changes()
+    if not paths:
+        return "工作區沒有留下改動"
+    branch = f"wip/{ticket}"
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        for args in (["read-tree", "HEAD"], ["add", "-A", "--", *paths]):
+            subprocess.run(["git", *args], cwd=ROOT, env=env, check=True, capture_output=True)
+        tree = subprocess.run(["git", "write-tree"], cwd=ROOT, env=env, check=True, capture_output=True,
+                              encoding="utf-8").stdout.strip()
+    commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"wip: {ticket} 未通過的實作（autopilot 保存）", cwd=ROOT)
+    git("update-ref", "-m", f"autopilot: {ticket} 未通過", f"refs/heads/{branch}", commit, cwd=ROOT)
+    in_head = [p for p in paths if git("ls-tree", "--name-only", "HEAD", "--", p, cwd=ROOT)]
+    added = [p for p in paths if p not in in_head]
+    if added:
+        git("rm", "-q", "--cached", "--ignore-unmatch", "--", *added, cwd=ROOT)
+        for path in added:
+            (ROOT / path).unlink(missing_ok=True)
+    if in_head:
+        git("checkout", "-q", "HEAD", "--", *in_head, cwd=ROOT)
+    return f"改動已存到分支 {branch}（{len(paths)} 個檔案），工作區已還原"
+
+
 def run_ticket_pipeline(ticket, cfg):
     """回傳 (狀態, 說明, exit code)。"""
     if has_feat_commit(ticket):
@@ -286,7 +316,9 @@ def run_ticket_pipeline(ticket, cfg):
 
     code = run("run_ticket.py", ticket)
     if code == 3:
-        return "stop", "鎖定後實作或審查回報規格問題，見 verdicts/ 與執行輸出", 3
+        return "blocked", f"鎖定後實作或審查回報規格問題，見 verdicts/ 與執行輸出；{shelve_attempt(ticket)}", 3
+    if code == 4:
+        return "failed", f"3 輪實作都沒通過；{shelve_attempt(ticket)}", 1
     if code != 0:
         return "stop", f"實作驗收沒通過（exit {code}）", 1
     return "done", "verify＋review pass，已 commit", 0
@@ -417,8 +449,8 @@ def execute(tickets, dependencies, cfg, push, milestone):
         if status == "stop":
             exit_code = code
             break
-        if status == "blocked":
-            exit_code = code
+        if status in BLOCKING:
+            exit_code = exit_code or code
 
     if push and exit_code == 0 and all(info["status"] in PASS for info in STATE["tickets"].values()):
         try:

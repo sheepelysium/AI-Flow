@@ -5,7 +5,8 @@
       而且工作目錄沒有票外的未 commit 變動（verdicts/ 與流程報告除外）。
 
 結果：exit 0 → 已 commit「feat: T03 <ticket 標題>」，等使用者看 git log 與 verdict 後 push。
-      exit 1 → 3 輪都沒通過，停下來回報。
+      exit 4 → 3 輪都沒通過，停下來回報（改動留在工作區，autopilot 會存到 wip/<ticket> 分支）。
+      exit 1 → 前提不符或腳本出錯。
       exit 3 → 規格問題，交給使用者決定。
 """
 
@@ -17,6 +18,7 @@ from pathlib import Path
 from _flow import ROOT, flow_worktree_changes, git, load_config, read_lock, ticket_path
 
 MAX_ROUNDS = 3
+ROUNDS_EXHAUSTED = 4  # 和前提不符、腳本出錯的 exit 1 分開，autopilot 才知道能不能只擋這張票
 SPEC_ISSUE_PREFIX = "規格問題"
 
 
@@ -133,7 +135,7 @@ def main():
         sys.exit(0)
 
     print(f"\n{ticket}: {MAX_ROUNDS} 輪都沒有通過，停下來回報。最後一次的原因：\n{feedback[-2000:]}")
-    sys.exit(1)
+    sys.exit(ROUNDS_EXHAUSTED)
 
 
 if __name__ == "__main__":

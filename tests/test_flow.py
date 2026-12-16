@@ -70,8 +70,18 @@ def test_locked_and_unlocked_tickets_use_different_failure_paths(workspace, monk
     audit.assert_not_called()
     runner.reset_mock()
     locked.return_value = True
-    assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("stop", 3)
+    shelve = Mock(return_value="改動已存到分支 wip/T01")
+    monkeypatch.setattr(autopilot, "shelve_attempt", shelve)
+    status, note, code = autopilot.run_ticket_pipeline("T01", cfg)
+    assert (status, code) == ("blocked", 3) and "wip/T01" in note  # 鎖後規格問題只擋這張
     runner.assert_called_once_with("run_ticket.py", "T01")
+    runner.return_value = 4
+    assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("failed", 1)  # 三輪未通過也只擋這張
+    assert shelve.call_count == 2
+    runner.return_value = 1
+    assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("stop", 1)  # 前提不符或腳本出錯仍停批
+    assert shelve.call_count == 2
+    runner.return_value = 3
     locked.return_value = False
     runner.side_effect = [0, 3]
     assert autopilot.run_ticket_pipeline("T01", cfg)[::2] == ("stop", 1)
@@ -712,3 +722,62 @@ def test_spec_check_passes_when_only_blocker_was_downgraded(workspace, monkeypat
     saved = autopilot.json.loads((root / "verdicts" / "T25.spec.json").read_text(encoding="utf-8"))
     assert saved["verdict"] == "pass" and saved["downgraded"] == 1
     assert "需要你回答" in (root / "verdicts" / "T25.spec.md").read_text(encoding="utf-8")
+
+
+def test_post_lock_failures_only_block_the_ticket_and_its_dependents(workspace, monkeypatch):
+    root, cfg = workspace
+    deps = {"T01": [], "T02": ["T01"], "T03": [], "T04": []}
+    for ticket, parents in deps.items():
+        write_ticket(root, ticket, ", ".join(parents) or "無")
+    pipeline = Mock(side_effect=[("failed", "3 輪實作都沒通過；改動已存到分支 wip/T01", 1),
+                                 ("blocked", "鎖定後實作或審查回報規格問題", 3), ("done", "通過", 0)])
+    push = Mock()
+    monkeypatch.setattr(autopilot, "run_ticket_pipeline", pipeline)
+    monkeypatch.setattr(autopilot.subprocess, "run", push)
+    assert autopilot.execute(list(deps), deps, cfg, True, "M4") == 1
+    assert [call.args[0] for call in pipeline.call_args_list] == ["T01", "T03", "T04"]
+    assert [autopilot.STATE["tickets"][t]["status"] for t in deps] == ["failed", "dependency", "blocked", "done"]
+    push.assert_not_called()
+    report = (root / "reports" / "里程碑成果-M4.md").read_text(encoding="utf-8")
+    assert "驗收未通過" in report and "wip/T01" in report
+    assert "- [ ] T01（驗收未通過）" in (root / "reports" / "決定清單-M4.md").read_text(encoding="utf-8")
+
+
+def test_shelve_attempt_saves_changes_to_wip_branch_and_cleans_worktree(tmp_path, monkeypatch):
+    import _flow
+
+    def sh(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True,
+                              encoding="utf-8").stdout.strip()
+    sh("init", "-q")
+    sh("config", "user.email", "t@example.com")
+    sh("config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    for name in ("kept.py", "edited.py", "removed.py"):
+        (tmp_path / "src" / name).write_text(f"# {name}\n", encoding="utf-8")
+    sh("add", ".")
+    sh("commit", "-q", "-m", "init")
+    head = sh("rev-parse", "HEAD")
+    (tmp_path / "src" / "edited.py").write_text("# 實作改了\n", encoding="utf-8")
+    (tmp_path / "src" / "removed.py").unlink()
+    (tmp_path / "src" / "new.py").write_text("# 新檔\n", encoding="utf-8")
+    (tmp_path / "src" / "marked.py").write_text("# run_ticket 用 add -N 標記的新檔\n", encoding="utf-8")
+    sh("add", "-N", "src/marked.py")
+    (tmp_path / "verdicts").mkdir()
+    (tmp_path / "verdicts" / "T01.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(autopilot, "ROOT", tmp_path)
+    monkeypatch.setattr(_flow, "ROOT", tmp_path)
+
+    note = autopilot.shelve_attempt("T01")
+    assert "wip/T01" in note and "4 個檔案" in note
+    assert _flow.flow_worktree_changes() == []                        # 下一張票可以開始
+    assert sh("rev-parse", "HEAD") == head and sh("diff", "--cached", "--name-only") == ""
+    assert (tmp_path / "src" / "edited.py").read_text(encoding="utf-8") == "# edited.py\n"
+    assert (tmp_path / "src" / "removed.py").exists() and not (tmp_path / "src" / "new.py").exists()
+    assert (tmp_path / "verdicts" / "T01.json").exists()               # verdict 留給使用者看
+    assert sh("rev-parse", "wip/T01^") == head
+    assert sh("show", "wip/T01:src/edited.py") == "# 實作改了"
+    assert sh("show", "wip/T01:src/new.py") == "# 新檔"
+    assert "marked.py" in sh("ls-tree", "--name-only", "wip/T01", "src/")
+    assert "removed.py" not in sh("ls-tree", "--name-only", "wip/T01", "src/")
+    assert autopilot.shelve_attempt("T01") == "工作區沒有留下改動"

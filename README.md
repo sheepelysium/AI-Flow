@@ -24,7 +24,7 @@ python scripts/autopilot.py T01 --milestone M1
 
 票都寫好、看過之後，也可以用 `python scripts/autopilot.py --pending --milestone M1` 一次跑完 tickets/ 裡所有還沒完成的票。
 
-進度頁在 .cache/進度.html。結束後查看 reports/ 的成果與決定清單，以及 verdicts/ 的逐票證據。開跑前會先跑已完成票的鎖定測試，沒過就不呼叫模型。接著各送一個短 prompt 確認兩個模型的 CLI 能用，登入過期或額度用完就不開跑。規格檢查只擋在測試本身時，會自動退回 verifier 修正最多 2 次。牽涉 ticket 的正式規格阻塞，保留測試提交，交由使用者決定；重跑時不用手動刪測試。
+進度頁在 .cache/進度.html。結束後查看 reports/ 的成果與決定清單，以及 verdicts/ 的逐票證據。開跑前會先跑已完成票的鎖定測試，沒過就不呼叫模型。接著各送一個短 prompt 確認兩個模型的 CLI 能用，登入過期或額度用完就不開跑。規格檢查只擋在測試本身時，會自動退回 verifier 修正最多 2 次。牽涉 ticket 的正式規格阻塞，保留測試提交，交由使用者決定；重跑時不用手動刪測試。規格阻塞（鎖定前或後）與三輪實作未通過只擋該票與依賴它的票，其他票照跑；鎖定後才被擋的票，改動存在 `wip/<ticket>` 分支。
 
 ## 目前限制
 
