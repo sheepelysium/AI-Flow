@@ -59,7 +59,8 @@
           "severity",
           "where",
           "detail",
-          "suggestion"
+          "suggestion",
+          "evidence"
         ],
         "properties": {
           "type": {
@@ -88,6 +89,9 @@
             "type": "string"
           },
           "suggestion": {
+            "type": "string"
+          },
+          "evidence": {
             "type": "string"
           }
         }

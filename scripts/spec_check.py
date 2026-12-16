@@ -34,6 +34,34 @@ ISSUE_TYPES = {
 }
 
 
+def _squash(text):
+    """比對引文用：拿掉空白與常見的 Markdown 標記，避免換行或粗體讓原文對不上。"""
+    return "".join(ch for ch in str(text) if not ch.isspace() and ch not in "`*_>")
+
+
+MIN_EVIDENCE = 6  # 引文太短（例如只引一個名詞）幾乎任何 ticket 都找得到，不算證據
+
+
+def downgrade_unsupported(issues, goal):
+    """盲寫不一致的 blocker 必須逐字引用背景與目標；引文對不上就降成 question。回傳被降級的筆數。
+
+    盲寫只看過背景與目標，所以「目標明確支持盲寫例子」要能在原文找到那一句。
+    T25 曾因為 ticket 明寫不改、盲寫卻預期要改，被誤判成 blocker 而停下來等人。
+    """
+    goal_text = _squash(goal)
+    downgraded = 0
+    for issue in issues:
+        if issue["type"] != "blind_mismatch" or issue["severity"] != "blocker":
+            continue
+        quote = _squash(issue.get("evidence", ""))
+        if len(quote) >= MIN_EVIDENCE and quote in goal_text:
+            continue
+        issue["severity"] = "question"
+        issue["detail"] += "（腳本降級：引文在背景與目標裡找不到，不能當成目標支持盲寫例子的證據）"
+        downgraded += 1
+    return downgraded
+
+
 def cell(text):
     return str(text).replace("|", "\\|").replace("\n", " ")
 
@@ -124,11 +152,12 @@ def main():
         raise SystemExit(f"檢查結果格式不符：\n{json.dumps(result, ensure_ascii=False)[:1000]}")
 
     # 3. 判定：不只看 verifier 自己寫的 verdict
+    downgraded = downgrade_unsupported(result["issues"], goal)
     reasons = []
     blockers = [i for i in result["issues"] if i["severity"] == "blocker"]
     if blockers:
         reasons.append(f"{len(blockers)} 個必須先處理的規格問題")
-    if result["verdict"] != "pass" and not blockers:
+    if result["verdict"] != "pass" and not blockers and not downgraded:
         reasons.append("verifier 判定 fail")
     if not result["examples"]:
         reasons.append("沒有產出例子表")
@@ -148,6 +177,7 @@ def main():
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "summary": result["summary"],
         "issues": result["issues"],
+        "downgraded": downgraded,
         "examples": result["examples"],
         "blind": blind,
     }
@@ -160,6 +190,8 @@ def main():
     print(f"{ticket}: 規格檢查 {record['verdict']}  （{len(result['examples'])} 筆例子、"
           f"{len(blockers)} 個 blocker、{len(questions)} 個待回答）")
     print(f"  {result['summary']}")
+    if downgraded:
+        print(f"  - {downgraded} 個盲寫不一致的 blocker 沒有附上背景與目標的原文，已降成待回答問題")
     for reason in reasons:
         print(f"  - {reason}")
     for i in result["issues"]:

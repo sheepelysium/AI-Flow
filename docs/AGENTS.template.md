@@ -18,7 +18,7 @@
 
 流程腳本要在裝好專案相依套件的環境執行（需要 Python 3.11 以上；用 uv 的專案寫成 `uv run python scripts/...`）。開跑前的基準回歸沒過就不開始，也不呼叫模型：這代表環境缺套件或既有功能已經壞了。基準回歸通過後，會各送一個短 prompt 給 implementer 與 verifier，任一邊的 CLI 失敗（常見是登入過期或額度用完）也不開始。
 
-規格檢查的 blocker 分兩種。只牽涉測試本身的（`test_vs_criterion` 測試與標準不一致、`untested_criterion` 標準沒有測試），`write_acceptance.py` 會把問題清單退回 verifier 修正測試再重新檢查，最多 2 次，ticket 不動。牽涉 ticket 的 blocker（目標與標準矛盾、標準互相矛盾、與既有文件衝突、與盲寫例子不同），或 verifier 修 2 次仍未通過，才算規格阻塞。
+規格檢查的 blocker 分兩種。只牽涉測試本身的（`test_vs_criterion` 測試與標準不一致、`untested_criterion` 標準沒有測試），`write_acceptance.py` 會把問題清單退回 verifier 修正測試再重新檢查，最多 2 次，ticket 不動。牽涉 ticket 的 blocker（目標與標準矛盾、標準互相矛盾、與既有文件衝突、與盲寫例子不同），或 verifier 修 2 次仍未通過，才算規格阻塞。與盲寫例子不同的 blocker 必須逐字引用背景與目標裡支持盲寫的那一句，`spec_check.py` 在原文找不到這句就把它降成待回答問題。
 
 被擋過的票重跑時不用手動刪測試：上次只擋在測試本身、之後沒人改過就接著修（`--fix`）；測試是流程產生的而 ticket 之後改過（通常是使用者回答了問題）就依新 ticket 重寫（`--force`）；規格檢查已通過且之後沒改就直接鎖定；手寫的測試只做規格檢查，不會被覆蓋。
 

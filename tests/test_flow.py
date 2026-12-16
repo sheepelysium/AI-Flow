@@ -669,3 +669,46 @@ def test_reports_flag_open_spec_questions_and_show_assumptions(workspace):
     assert "- [x] T01 的待回答問題（2 個）已過目" in again                     # 重跑報告不洗掉勾選
     assert "- [ ] T02 的待回答問題（2 個）已過目" in again
     assert "- [x] T02\n" in again and "- [ ] T01\n" in again                 # 重跑勾選互不影響
+
+
+def mismatch(evidence, severity="blocker", kind="blind_mismatch"):
+    return {"type": kind, "severity": severity, "where": "tickets/T25.md:20", "detail": "盲寫預期不同",
+            "suggestion": "改 ticket", "evidence": evidence}
+
+
+def test_blind_mismatch_blocker_needs_verbatim_quote_from_goal():
+    goal = "# T25\n## 背景與目標\n\n每次 **push** 都要跑測試，\n`pyproject.toml` 的設定不改。\n"
+    issues = [mismatch("每次 push 都要跑測試，"),            # 原文換了行、拿掉粗體也算對得上
+              mismatch("pyproject 要改成 package = true"),    # 原文沒有這句（T25 的情況）
+              mismatch(""),                                   # 沒附引文
+              mismatch("測試"),                               # 太短，幾乎任何 ticket 都有
+              mismatch("", kind="goal_vs_criterion")]         # 其他類型不受影響
+    assert spec_check.downgrade_unsupported(issues, goal) == 3
+    assert [i["severity"] for i in issues] == ["blocker", "question", "question", "question", "blocker"]
+    assert "腳本降級" in issues[1]["detail"]
+
+
+def test_spec_check_passes_when_only_blocker_was_downgraded(workspace, monkeypatch):
+    root, cfg = workspace
+    write_ticket(root, "T25")
+    cfg["spec"]["reference_docs"] = []
+    prepare_pytest_files(root)
+    (root / "acceptance" / "test_t25.py").write_text("def test_c1_a():\n    assert False\n", encoding="utf-8")
+    (root / "prompts").mkdir()
+    (root / "prompts" / "spec_check.md").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(spec_check, "ROOT", root)
+    monkeypatch.setattr(spec_check, "load_config", lambda: cfg)
+    monkeypatch.setattr(spec_check, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(spec_check, "run_blind", Mock(return_value={"examples": [], "open_questions": []}))
+    monkeypatch.setattr(spec_check, "ask_agent", Mock(return_value={
+        "ticket": "T25", "verdict": "fail", "summary": "盲寫不同", "issues": [mismatch("改成 package = true")],
+        "examples": [{"criterion": "1", "input": "x", "expected": "y", "test": "test_c1_a"}]}))
+    monkeypatch.setattr(spec_check, "spec_fingerprint", Mock(return_value="same"))
+    monkeypatch.setattr(sys, "argv", ["spec_check.py", "T25", "acceptance/test_t25.py"])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    with pytest.raises(SystemExit) as exc:
+        spec_check.main()
+    assert exc.value.code == 0                                  # verifier 寫 fail，但唯一的 blocker 沒有證據
+    saved = autopilot.json.loads((root / "verdicts" / "T25.spec.json").read_text(encoding="utf-8"))
+    assert saved["verdict"] == "pass" and saved["downgraded"] == 1
+    assert "需要你回答" in (root / "verdicts" / "T25.spec.md").read_text(encoding="utf-8")

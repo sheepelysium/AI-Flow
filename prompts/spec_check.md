@@ -46,6 +46,10 @@
 逐筆拿去和驗收標準、測試比對。結果不同時：目標文字明確支持盲寫例子 → `blind_mismatch` + `blocker`；
 目標文字本身沒講清楚 → `ambiguous` + `question`。盲寫的 `open_questions` 如果驗收標準也沒回答，同樣記成 `ambiguous`。
 
+`blind_mismatch` 的 `blocker` 必須在 `evidence` 逐字複製「背景與目標」裡支持盲寫例子的那一句（照原文，不要改寫或摘要）。
+找不到這樣的一句，就表示目標沒講清楚或目標其實支持 ticket 的寫法，記成 `ambiguous` + `question`。
+腳本會檢查這句話真的出現在背景與目標裡，找不到就自動降成 `question`。其他 issue 的 `evidence` 可以留空字串。
+
 ```json
 <blind>
 ```
