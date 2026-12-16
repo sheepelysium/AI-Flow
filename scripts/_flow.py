@@ -205,6 +205,9 @@ def spec_fingerprint(ticket, tests, cfg):
 
 # 規格檢查的問題類型裡，只有這兩種是「測試寫得不對、ticket 不用改」，可以退回 verifier 重寫
 TEST_SIDE_ISSUES = {"test_vs_criterion", "untested_criterion"}
+# 驗收標準和背景與目標對不上：背景與目標是使用者確認過的，只改驗收標準就可能解決
+CRITERIA_SIDE_ISSUES = {"goal_vs_criterion", "criterion_vs_criterion", "blind_mismatch"}
+FIX_LOG_HEADING = "## 規格修正紀錄"
 
 
 def rewrite_feedback(spec):
@@ -222,6 +225,20 @@ def rewrite_feedback(spec):
     lines = [f"- （{i['where']}）{i['detail']}\n  - 建議：{i['suggestion']}" for i in blockers]
     lines += [f"- 這條驗收標準沒有任何測試在檢查：{criterion}" for criterion in untested]
     return "\n".join(lines)
+
+
+def criteria_fix_issues(spec):
+    """規格檢查的 blocker 都能靠只改驗收標準（加上重寫測試）解決時，回傳要交給 verifier 的清單；否則回傳空字串。
+
+    只要有一個 blocker 牽涉背景與目標以外的東西（與既有文件或其他 ticket 衝突，例如已鎖定的測試），
+    或規格檢查沒有任何驗收標準這一側的 blocker，就不自動修。
+    """
+    blockers = [i for i in spec["issues"] if i["severity"] == "blocker"]
+    if spec["verdict"] == "pass" or not any(i["type"] in CRITERIA_SIDE_ISSUES for i in blockers):
+        return ""
+    if any(i["type"] not in CRITERIA_SIDE_ISSUES | TEST_SIDE_ISSUES for i in blockers):
+        return ""
+    return "\n".join(f"- [{i['type']}]（{i['where']}）{i['detail']}\n  - 建議：{i['suggestion']}" for i in blockers)
 
 
 def extract_json(text):

@@ -521,11 +521,114 @@ def test_test_side_blocker_is_rewritten_by_verifier_then_passes(workspace, monke
     blind.assert_called_once()  # ticket 沒變，盲寫不重跑
 
 
-def test_ticket_side_blocker_is_not_retried(workspace, monkeypatch):
+def test_blocker_outside_the_ticket_is_not_retried(workspace, monkeypatch):
     root, cfg = workspace
-    verifier, commits, _ = rewrite_fixture(root, cfg, monkeypatch, [(3, [issue("goal_vs_criterion")])], [])
+    verifier, commits, _ = rewrite_fixture(
+        root, cfg, monkeypatch, [(3, [issue("goal_vs_criterion"), issue("doc_conflict")])], [])
     assert run_write_acceptance() == 3
     assert verifier.call_count == 1 and len(commits) == 1
+
+
+def test_criteria_fix_issues_only_when_every_blocker_is_on_the_criteria_side():
+    import _flow
+    for kind in ("goal_vs_criterion", "criterion_vs_criterion", "blind_mismatch"):
+        assert kind in _flow.criteria_fix_issues(spec_record([issue(kind), issue("test_vs_criterion")]))
+    assert _flow.criteria_fix_issues(spec_record([issue("test_vs_criterion")])) == ""     # 交給退回 verifier 修測試
+    assert _flow.criteria_fix_issues(spec_record([issue("goal_vs_criterion"), issue("doc_conflict")])) == ""
+    assert _flow.criteria_fix_issues(spec_record([issue("goal_vs_criterion", "question")])) == ""
+
+
+def criteria_fixer(fix):
+    """verifier 替身：修驗收標準時回 fix，寫測試時回測試。"""
+    def answer(role, prompt, schema, **_):
+        if schema.endswith("spec_fix.schema.json"):
+            return {"ticket": "T16", **fix}
+        extra = "\ndef test_c3_c():\n    assert result(3) == 'c'\n" if "\n3. " in prompt else ""
+        return {"ticket": "T16", "test_code": FAILING_TESTS + extra, "shells": []}
+    return answer
+
+
+FIX = {"decision": "fix", "reason": "標準 2 和目標方向相反",
+       "criteria": "1. 第一條\n2. 第二條（依目標改正）\n3. 補上目標要求的檢查",
+       "changes": [{"criterion": "2", "before": "2. 第二條", "after": "2. 第二條（依目標改正）", "why": "目標第 1 句"},
+                   {"criterion": "3", "before": "", "after": "3. 補上目標要求的檢查", "why": "目標第 2 句"}]}
+
+
+def test_criteria_side_blocker_fixes_only_the_criteria_then_rewrites_tests(workspace, monkeypatch):
+    root, cfg = workspace
+    verifier, commits, blind = rewrite_fixture(
+        root, cfg, monkeypatch, [(3, [issue("goal_vs_criterion")]), (0, [])], [])
+    (root / "prompts" / "spec_fix.md").write_text(
+        (Path(__file__).resolve().parents[1] / "prompts" / "spec_fix.md").read_text(encoding="utf-8"), encoding="utf-8")
+    before = (root / "tickets" / "T16.md").read_text(encoding="utf-8")
+    verifier.side_effect = criteria_fixer(FIX)
+    assert run_write_acceptance() == 0
+    after = (root / "tickets" / "T16.md").read_text(encoding="utf-8")
+    goal = before.partition("## 驗收標準")[0]
+    assert after.startswith(goal + "## 驗收標準\n1. 第一條\n2. 第二條（依目標改正）\n3. 補上目標要求的檢查\n\n## 自行決定")
+    assert "重跑票: T16" in after                                          # 其他段落原樣保留
+    log = after.partition("## 規格修正紀錄")[2]
+    assert "標準 2：2. 第二條 → 2. 第二條（依目標改正）。依據：目標第 1 句" in log
+    assert "標準 3：（新增） → 3. 補上目標要求的檢查" in log
+    fix_prompt = verifier.call_args_list[1].args[1]
+    assert "goal_vs_criterion 的說明" in fix_prompt and "背景與目標是使用者確認過的" in fix_prompt
+    third = verifier.call_args_list[2].args[1]
+    assert "補上目標要求的檢查" in third and "規格檢查退回的問題" not in third    # 依新標準整份重寫
+    assert commits == ["test: T16 驗收測試與空殼", "test: T16 依規格檢查修正驗收標準，重寫驗收測試"]
+    blind.assert_called_once()                                             # 背景與目標沒變，盲寫不重跑
+
+
+@pytest.mark.parametrize("fix", [
+    {**FIX, "decision": "ask", "criteria": ""},                                              # verifier 認為要問人
+    {**FIX, "criteria": "1. 第一條（只剩一條）"},                                             # 刪了標準 2
+    {**FIX, "criteria": "1. 第一條\n2. 第二條\n\n## 背景與目標\n偷改目標"},                  # 夾帶新段落
+    {**FIX, "changes": []},                                                                  # 沒交代改了什麼
+])
+def test_unusable_criteria_fix_leaves_ticket_for_user(workspace, monkeypatch, fix):
+    root, cfg = workspace
+    verifier, commits, _ = rewrite_fixture(root, cfg, monkeypatch, [(3, [issue("blind_mismatch")])], [])
+    (root / "prompts" / "spec_fix.md").write_text("fixture", encoding="utf-8")
+    before = (root / "tickets" / "T16.md").read_text(encoding="utf-8")
+    verifier.side_effect = criteria_fixer(fix)
+    assert run_write_acceptance() == 3
+    assert (root / "tickets" / "T16.md").read_text(encoding="utf-8") == before
+    assert len(commits) == 1
+
+
+def test_apply_criteria_fix_keeps_everything_outside_the_criteria():
+    ticket = "# T1\n\n## 背景與目標\n\n目標。\n\n## 驗收標準\n\n1. 舊\n\n## 自行決定\n\n- 決定\n"
+    fixed = write_acceptance.apply_criteria_fix(ticket, "## 驗收標準", "1. 新\n2. 補", "- 第一次")
+    assert fixed == ("# T1\n\n## 背景與目標\n\n目標。\n\n## 驗收標準\n\n1. 新\n2. 補\n\n## 自行決定\n\n- 決定"
+                     "\n\n## 規格修正紀錄\n\n- 第一次\n")
+    again = write_acceptance.apply_criteria_fix(fixed + "\n## assumptions\n\n- 假設\n", "## 驗收標準", "1. 新", "- 第二次")
+    assert "## 規格修正紀錄\n\n- 第一次\n- 第二次\n\n## assumptions" in again   # 紀錄累加在原段落
+
+
+def test_criteria_are_fixed_at_most_once_per_run(workspace, monkeypatch):
+    root, cfg = workspace
+    still_bad = (3, [issue("goal_vs_criterion")])
+    verifier, commits, _ = rewrite_fixture(root, cfg, monkeypatch, [still_bad, still_bad], [])
+    (root / "prompts" / "spec_fix.md").write_text("fixture", encoding="utf-8")
+    verifier.side_effect = criteria_fixer(FIX)
+    assert run_write_acceptance() == 3
+    assert [c.args[2] for c in verifier.call_args_list].count("prompts/spec_fix.schema.json") == 1
+    assert len(commits) == 2
+
+
+def test_reports_list_auto_fixed_criteria_for_review(workspace):
+    root, cfg = workspace
+    write_ticket(root, "T01")
+    with open(root / "tickets" / "T01.md", "a", encoding="utf-8") as f:
+        f.write("\n## 規格修正紀錄\n\n- 2026-12-16 流程自動修正：標準 2 方向相反\n")
+    autopilot.STATE.update(order=["T01"], push="未授權", tickets={
+        "T01": {"status": "done", "stage": "完成", "secs": 1.0, "tests": "2/2（通過）"}})
+    summary, decisions = autopilot.write_reports("M4", cfg, elapsed=1)
+    assert "待你過目：T01（驗收標準已自動修正）" in summary.read_text(encoding="utf-8")
+    checklist = decisions.read_text(encoding="utf-8")
+    assert "- [ ] T01 的規格自動修正已過目" in checklist and "標準 2 方向相反" in checklist
+    decisions.write_text(checklist.replace("- [ ] T01 的規格自動修正", "- [x] T01 的規格自動修正"), encoding="utf-8")
+    autopilot.write_reports("M4", cfg, elapsed=1)
+    assert "- [x] T01 的規格自動修正已過目" in decisions.read_text(encoding="utf-8")
 
 
 def test_rewrites_stop_at_limit_and_hand_over_to_user(workspace, monkeypatch):
@@ -669,7 +772,7 @@ def test_reports_flag_open_spec_questions_and_show_assumptions(workspace):
     assert "待你過目：T01（2 個待回答問題）、T02（2 個待回答問題）" in report   # 子項目「建議」不算問題
     assert "T03（" not in report
     assert "- [ ] T01 的待回答問題（2 個）已過目" in checklist
-    assert checklist.index("## 待回答問題過目") < checklist.index("## 重跑勾選") < checklist.index("- [ ] T01\n")
+    assert checklist.index("## 待你過目") < checklist.index("## 重跑勾選") < checklist.index("- [ ] T01\n")
     assert "- 快取壞掉時重算。" in checklist                                 # 問題旁邊看得到實作的做法
     assert "實作沒有在 ticket 的 assumptions 記下做法。" in checklist          # 只有範本提示文字算沒填
     decisions.write_text(checklist.replace("- [ ] T01 的待回答", "- [x] T01 的待回答")

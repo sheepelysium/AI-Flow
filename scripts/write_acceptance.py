@@ -13,7 +13,11 @@
   4. 執行 spec_check.py，產出 verdicts/<ticket>.spec.md 的例子表。
   5. 規格檢查的 blocker 全部是測試本身的問題（測試與標準不一致、標準沒有測試）時，
      把問題清單退回 verifier 修正測試，再從第 2 步重來，最多 2 次。ticket 不會被改。
-     牽涉 ticket 的 blocker，或修了 2 次還沒過，才交給使用者。
+  6. blocker 是驗收標準和背景與目標對不上（目標與標準矛盾、標準互相矛盾、與盲寫例子不同）時，
+     請 verifier 判斷能不能只改驗收標準解決。只有一種合理改法才修：腳本只替換驗收標準段落
+     （背景與目標一個字都不動、不刪任何一條標準），在 ticket 最後的「規格修正紀錄」記下改了什麼，
+     再依新標準整份重寫測試並重跑規格檢查。每次執行最多修 1 次。
+     與既有文件或其他 ticket 衝突、verifier 判定要問人、或修了還沒過，才交給使用者。
 
 結果：exit 0 → 等使用者看例子表後執行 lock_acceptance.py。
       exit 1 → 產生測試失敗。
@@ -28,8 +32,12 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from _flow import (ROOT, ask_agent, copy_worktree, criterion_numbers, git, load_config, parse_junit,
-                   precheck_cases, rewrite_feedback, run_pytest, spec_fingerprint, tag_name, ticket_path)
+import re
+from datetime import date
+
+from _flow import (FIX_LOG_HEADING, ROOT, ask_agent, copy_worktree, criteria_fix_issues, criterion_numbers, git,
+                   load_config, parse_junit, precheck_cases, rewrite_feedback, run_pytest, spec_fingerprint,
+                   tag_name, ticket_path)
 
 MAX_ATTEMPTS = 2
 MAX_REWRITES = 2  # 規格檢查只擋在測試本身時，退回 verifier 修正的次數上限
@@ -154,6 +162,59 @@ def generate(ticket, prompt, test_path, cfg, criteria):
     return None, 0
 
 
+def _section_span(text, heading):
+    """heading 段落內容（標題下一行到下一個 ## 之前）的起訖位置；找不到回傳 None。"""
+    match = re.search(rf"^{re.escape(heading)}[ \t]*\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+    return match.span(1) if match else None
+
+
+def apply_criteria_fix(text, heading, criteria, log_entry):
+    """只替換驗收標準段落，並把修正紀錄加到「規格修正紀錄」段落（沒有就加在檔尾）。"""
+    start, end = _section_span(text, heading)
+    lead = text[start:end][:len(text[start:end]) - len(text[start:end].lstrip("\n"))]  # 標題下原本的空行
+    text = text[:start] + lead + criteria.strip() + "\n\n" + text[end:].lstrip("\n")
+    span = _section_span(text, FIX_LOG_HEADING)
+    if span is None:
+        return text.rstrip() + f"\n\n{FIX_LOG_HEADING}\n\n{log_entry}\n"
+    _, end = span
+    return text[:end].rstrip() + f"\n{log_entry}\n\n" + text[end:].lstrip("\n")
+
+
+def fix_criteria(ticket, ticket_file, spec, cfg):
+    """請 verifier 只改驗收標準解決規格檢查的 blocker。改好就寫回 ticket 並回傳 True（由呼叫端 commit）。"""
+    heading = cfg["spec"]["criteria_heading"]
+    text = ticket_file.read_text(encoding="utf-8")
+    prompt = (ROOT / "prompts" / "spec_fix.md").read_text(encoding="utf-8")
+    for key, value in {"<ticket>": ticket, "<criteria_heading>": heading, "<issues>": criteria_fix_issues(spec),
+                       "<ticket_path>": ticket_file.relative_to(ROOT).as_posix(), "<ticket_text>": text}.items():
+        prompt = prompt.replace(key, value)
+    print(f"規格檢查的 blocker 在驗收標準這一側，請 verifier（{cfg['roles']['verifier']}）判斷能不能只改驗收標準")
+    result = ask_agent("verifier", prompt, "prompts/spec_fix.schema.json")
+    if result.get("ticket") != ticket or result.get("decision") not in ("fix", "ask"):
+        print("  verifier 回傳格式不符，交給使用者")
+        return False
+    if result["decision"] != "fix":
+        print(f"  verifier 判定要問使用者：{result.get('reason', '')}")
+        return False
+    old = criterion_numbers(text, heading)
+    new_text = apply_criteria_fix(text, heading, result["criteria"], "")
+    new = criterion_numbers(new_text, heading)
+    if re.search(r"^#{1,2} ", result["criteria"], re.MULTILINE):
+        print("  修正不合格（驗收標準裡不能有新的段落標題），交給使用者")
+        return False
+    if not result["changes"] or len(set(new)) != len(new) or not set(old) <= set(new):
+        print(f"  修正不合格（沒有列出改動、編號重複或刪了標準：{old} → {new}），交給使用者")
+        return False
+    lines = [f"- {date.today()} 流程自動修正（verifier：{cfg['roles']['verifier']}）：{result['reason']}"]
+    for c in result["changes"]:
+        before = c["before"].strip() or "（新增）"
+        lines.append(f"  - 標準 {c['criterion']}：{before} → {c['after'].strip()}。依據：{c['why'].strip()}")
+    ticket_file.write_text(apply_criteria_fix(text, heading, result["criteria"], "\n".join(lines)),
+                           encoding="utf-8", newline="\n")
+    print("  已修正驗收標準：\n" + "\n".join(lines))
+    return True
+
+
 def run_spec_check(ticket, test_path, blind):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
         json.dump(blind, f, ensure_ascii=False)
@@ -205,6 +266,7 @@ def main():
     from spec_check import run_blind
     goal = ticket_text.partition(heading)[0]
 
+    criteria_fixed = False  # 這次執行已經自動修過驗收標準
     with ThreadPoolExecutor(max_workers=1) as pool:
         blind_future = pool.submit(run_blind, goal) if blind is None else None
         while True:
@@ -233,6 +295,7 @@ def main():
             git("add", "--", *to_commit, cwd=ROOT)
             if git("diff", "--cached", "--name-only", "--", *to_commit, cwd=ROOT):
                 subject = (f"test: {ticket} 驗收測試依規格檢查修正（第 {rewrites} 次）" if issues
+                           else f"test: {ticket} 依規格檢查修正驗收標準，重寫驗收測試" if criteria_fixed
                            else f"test: {ticket} 驗收測試與空殼")
                 git("commit", "-q", "-m", subject, "--", *to_commit, cwd=ROOT)
                 print(f"  已 commit：{', '.join(to_commit)}")
@@ -244,7 +307,14 @@ def main():
             spec = load_spec(ticket)
             issues = rewrite_feedback(spec) if spec else ""
             if not issues:
-                break  # blocker 牽涉 ticket：交給使用者
+                # 背景與目標不動；能只改驗收標準解決的，修一次後依新標準整份重寫測試
+                if criteria_fixed or not spec or not criteria_fix_issues(spec) \
+                        or not fix_criteria(ticket, ticket_file, spec, cfg):
+                    break  # 交給使用者
+                criteria_fixed = True
+                ticket_text = ticket_file.read_text(encoding="utf-8")
+                criteria = criterion_numbers(ticket_text, heading)
+                continue
             if rewrites >= MAX_REWRITES:
                 print(f"{ticket}: verifier 修正 {MAX_REWRITES} 次後規格檢查仍未通過，交給使用者決定")
                 break

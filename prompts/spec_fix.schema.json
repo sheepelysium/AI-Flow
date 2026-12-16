@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticket", "decision", "reason", "criteria", "changes"],
+  "properties": {
+    "ticket": {"type": "string"},
+    "decision": {"type": "string", "enum": ["fix", "ask"]},
+    "reason": {"type": "string"},
+    "criteria": {"type": "string"},
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion", "before", "after", "why"],
+        "properties": {
+          "criterion": {"type": "string"},
+          "before": {"type": "string"},
+          "after": {"type": "string"},
+          "why": {"type": "string"}
+        }
+      }
+    }
+  }
+}

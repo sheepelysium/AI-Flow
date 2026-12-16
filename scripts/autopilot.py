@@ -21,7 +21,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-from _flow import (ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
+from _flow import (FIX_LOG_HEADING, ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
                    ticket_path)
 
 RECORD = ROOT / "docs" / "授權紀錄.md"
@@ -369,12 +369,12 @@ def write_reports(milestone, cfg, elapsed):
     previous = decisions.read_text(encoding="utf-8") if decisions.exists() else ""
     selected = set(re.findall(r"^- \[[xX]\] (T\d+)$|^- \[[xX]\] (T\d+)（", previous, re.MULTILINE))
     selected = {a or b for a, b in selected}
-    reviewed = set(re.findall(r"^- \[[xX]\] (T\d+) 的待回答問題", previous, re.MULTILINE))
+    reviewed = set(re.findall(r"^- \[[xX]\] (T\d+ 的(?:待回答問題|規格自動修正))", previous, re.MULTILINE))
     kept = [k for k in (keep_manual(summary), keep_manual(decisions)) if k]
     checklist = [f"# {milestone} 決定清單", "", "## 重跑勾選", "",
                  "勾選後在對話確認下一批範圍。若要改動已完成的功能，另開追蹤票。", ""]
     details = []
-    pending = []  # (ticket, 待回答問題數)：做完了，但留下要使用者過目的問題
+    pending = []  # (ticket, 成果頁說明, 過目項目, 項目補充)：流程沒停下來、要使用者事後過目的事
     for ticket in order:
         info = rows[ticket]
         status = info["status"]
@@ -387,8 +387,13 @@ def write_reports(milestone, cfg, elapsed):
         ticket_text = path.read_text(encoding="utf-8")
         questions = section(spec.read_text(encoding="utf-8"), "需要你回答") if spec.exists() else ""
         if status == "done" and bullet_count(questions):
-            pending.append((ticket, bullet_count(questions)))
-            note += f" · {bullet_count(questions)} 個待回答問題，實作已自行假設，待你過目"
+            n = bullet_count(questions)
+            pending.append((ticket, f"{n} 個待回答問題", f"{ticket} 的待回答問題", f"（{n} 個）"))
+            note += f" · {n} 個待回答問題，實作已自行假設，待你過目"
+        fixes = section(ticket_text, FIX_LOG_HEADING[3:])
+        if status != "skipped" and fixes:
+            pending.append((ticket, "驗收標準已自動修正", f"{ticket} 的規格自動修正", ""))
+            note += " · 驗收標準已由流程自動修正，待你過目"
         tests = info.get("tests") or "未執行"
         summary_lines.append(f"| {link} | {LABELS[status]} | {tests} | {info['secs']:.1f} | {note} |")
         checked = "x" if ticket in selected else " "
@@ -397,16 +402,19 @@ def write_reports(milestone, cfg, elapsed):
         own = section(ticket_text, "自行決定")
         details.extend([f"## {link}", "", "### 自行決定", "", own or "無紀錄。", "",
                         "### 規格檢查參考問題", "", questions or "無紀錄。", ""])
+        if status != "skipped" and fixes:
+            details.extend(["### 規格自動修正（背景與目標沒有動，只改了驗收標準）", "", fixes, ""])
         if questions:
             details.extend(["### 實作採用的假設", "",
                             assumptions_of(ticket_text) or "實作沒有在 ticket 的 assumptions 記下做法。", ""])
     if pending:
-        summary_lines[3:3] = ["待你過目：" + "、".join(f"{t}（{n} 個待回答問題）" for t, n in pending)
-                              + "。規格檢查沒有擋下這些問題，實作已自行選了做法，"
-                              f"請到[決定清單]({decisions.name})對照問題與實作假設。", ""]
-        checklist[2:2] = ["## 待回答問題過目", "",
-                          "看過問題與下方的「實作採用的假設」後勾選。不同意實作的做法時，另開追蹤票。", ""] + [
-            f"- [{'x' if t in reviewed else ' '}] {t} 的待回答問題（{n} 個）已過目" for t, n in pending] + [""]
+        summary_lines[3:3] = ["待你過目：" + "、".join(f"{t}（{what}）" for t, what in
+                                                     dict.fromkeys((t, w) for t, w, _, _ in pending))
+                              + "。流程沒有停下來等你，已自行選了做法，"
+                              f"請到[決定清單]({decisions.name})對照問題、實作假設與規格修正紀錄。", ""]
+        checklist[2:2] = ["## 待你過目", "",
+                          "看過下方各票的「實作採用的假設」或「規格自動修正」後勾選。不同意時另開追蹤票。", ""] + [
+            f"- [{'x' if key in reviewed else ' '}] {key}{extra}已過目" for _, _, key, extra in pending] + [""]
     summary_lines.extend([
         "", "本票鎖定測試：`verify.py Txx` 只跑該票 `accept/Txx` 記載的測試。",
         "跨票回歸：`run_ticket.py` 在 commit 前逐票跑其他已完成票的 `verify.py --no-write`，"
