@@ -49,7 +49,7 @@ def flow_worktree_changes():
             paths.extend((path, next(entries)))
         elif not path.startswith("verdicts/") and not (
             entry[:2] in ("??", " M")
-            and re.fullmatch(r"reports/(?:里程碑成果|決定清單)-[\w-]+\.md", path)
+            and re.fullmatch(r"reports/(?:(?:里程碑成果|決定清單)-[\w-]+|lite-T\d+)\.md", path)
         ):
             paths.append(path)
     return paths

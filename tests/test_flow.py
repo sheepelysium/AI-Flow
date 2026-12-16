@@ -382,6 +382,7 @@ def test_worktree_filter_only_exempts_verdicts_and_generated_reports(monkeypatch
         " M reports/里程碑成果-M4-先前.md",
         "M  reports/決定清單-M4.md",          # 已 staged：不放行
         "?? reports/eval3.json",              # 其他報告：不放行
+        "?? reports/lite-T30.md",             # lite.py 被擋時留下的報告：放行，重跑才不會卡住
         "?? reports/sub/決定清單-M4.md",       # 子資料夾：不放行
         " M scripts/verify.py",
         " M acceptance/test_t01.py",
@@ -982,3 +983,52 @@ def test_push_stops_on_conflict_or_regression_without_pushing(pushed_clone):
     assert not ok and "T05 的鎖定測試沒過" in note and "已退回合併前" in note
     assert sh_local("rev-parse", "HEAD") == before and sh_local("status", "--porcelain") == ""
     assert sh_remote("rev-parse", "main") == remote_before
+
+
+def test_lite_stops_before_implementation_when_spec_has_blocker(workspace, monkeypatch):
+    import lite
+    root, cfg = workspace
+    write_ticket(root, "T30")
+    cfg["spec"]["reference_docs"] = []
+    cfg["roles"]["checker"] = "codex"
+    (root / "prompts").mkdir()
+    (root / "prompts" / "lite_check.md").write_text("<ticket> <locked>", encoding="utf-8")
+    checker = Mock(return_value={"ticket": "T30", "verdict": "fail", "summary": "httpx 和 T25 衝突", "issues": [
+        {"type": "doc_conflict", "severity": "blocker", "where": "tickets/T30.md:20",
+         "detail": "T25 鎖定相依套件只有 networkx", "suggestion": "改用標準函式庫"}]})
+    goal = Mock()
+    monkeypatch.setattr(lite, "ROOT", root)
+    monkeypatch.setattr(lite, "load_config", lambda: cfg)
+    monkeypatch.setattr(lite, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(lite, "flow_worktree_changes", lambda: [])
+    monkeypatch.setattr(lite, "ask_agent", checker)
+    monkeypatch.setattr(lite, "run_goal", goal)
+    monkeypatch.setattr(sys, "argv", ["lite.py", "T30"])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    with pytest.raises(SystemExit) as exc:
+        lite.main()
+    assert exc.value.code == 3
+    goal.assert_not_called()                                            # 有 blocker 就不動工
+    assert checker.call_args.args[0] == "checker" and "T30 acceptance" in checker.call_args.args[1]
+    report = (root / "reports" / "lite-T30.md").read_text(encoding="utf-8")
+    assert "T25 鎖定相依套件只有 networkx" in report and "沒有動工" in report
+
+
+def test_lite_keeps_last_text_reply_when_goal_ends_on_an_empty_turn(tmp_path, monkeypatch):
+    import json as _json
+    import lite
+    events = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "需要: 你的決定。我維持停止。"}]}},
+              {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+              {"type": "result", "subtype": "success", "num_turns": 30, "result": ""}]
+
+    def fake_run(cmd, stdout, **_):
+        stdout.write("\n".join(_json.dumps(e, ensure_ascii=False) for e in events) + "\n")
+
+    monkeypatch.setattr(lite, "ROOT", tmp_path)
+    monkeypatch.setattr(lite, "find_executable", lambda name: name)
+    monkeypatch.setattr(lite.subprocess, "run", fake_run)
+    (tmp_path / "tickets").mkdir()
+    cfg = {"verify": {"locked_paths": ["acceptance"]}}
+    result, reply = lite.run_goal("T30", tmp_path / "tickets" / "T30.md", [], 30, cfg, tmp_path / "log.jsonl")
+    assert result["num_turns"] == 30
+    assert reply == "需要: 你的決定。我維持停止。"     # 最後一輪是空的，仍要拿到更早的回報

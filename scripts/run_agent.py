@@ -64,6 +64,10 @@ def main():
               "驗收者必須是不同家的模型。請修改 ai-flow.toml。", file=sys.stderr)
         sys.exit(2)
 
+    if args.role == "checker" and agents[roles["checker"]]["family"] == implementer["family"]:
+        print(f"拒絕執行：checker 與 implementer 同屬 {implementer['family']}。請修改 ai-flow.toml。", file=sys.stderr)
+        sys.exit(2)
+
     agent = agents[roles[args.role]]
     prompt = args.prompt_file.read_text(encoding="utf-8")
     via_stdin = agent.get("prompt_via", "arg") == "stdin"

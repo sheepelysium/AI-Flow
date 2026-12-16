@@ -3,6 +3,7 @@
 [roles]
 implementer = "claude"   # claude | codex | copilot
 verifier    = "gemini"   # 必須跟 implementer 不同 family，run_agent.py 會檢查
+checker     = "codex"    # lite.py 動工前的規格檢查；同樣必須跟 implementer 不同 family
 
 [verify]
 locked_paths     = ["acceptance"]              # 鎖定後被動到就判定不通過；第一個同時是 --confcutdir
