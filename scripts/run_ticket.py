@@ -10,6 +10,7 @@
       exit 3 → 規格問題，交給使用者決定。
 """
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,21 @@ from _flow import ROOT, flow_worktree_changes, git, load_config, read_lock, tick
 MAX_ROUNDS = 3
 ROUNDS_EXHAUSTED = 4  # 和前提不符、腳本出錯的 exit 1 分開，autopilot 才知道能不能只擋這張票
 SPEC_ISSUE_PREFIX = "規格問題"
+
+
+SAME_FAILURE_NUDGE = (
+    "\n\n## 這一輪和上一輪失敗在同樣的地方\n\n"
+    "失敗的項目和上一輪完全相同：{items}。上一輪的改法沒有解決問題。"
+    "請先重新讀 ticket 與失敗的斷言，找出根本原因，換一個方向，不要重複上一輪的做法。\n")
+
+
+def failure_signature(stage, output):
+    """失敗指紋：哪個關卡、哪些測試或標準沒過。看不出具體項目（例如 implementer 執行失敗）回傳 None。
+
+    只取測試名稱、跨票回歸失敗的票號與審查未驗證的標準，耗時、暫存路徑這類每輪都會變的字不算。
+    """
+    items = sorted(set(re.findall(r"\btest_c\d+\w*|\bT\d+: fail\b|未驗證：[^\n]*", output)))
+    return (stage, tuple(items)) if items else None
 
 
 def run_script(name, *args):
@@ -86,7 +102,19 @@ def main():
     if title.startswith(ticket):
         title = title[len(ticket):].strip()
 
-    feedback = ""
+    feedback, previous = "", None
+
+    def failed(stage, output):
+        """記下這輪的失敗；和上一輪失敗在同樣的地方時，提醒下一輪換方向（OpenHands 的卡住偵測）。"""
+        nonlocal previous
+        signature = failure_signature(stage, output)
+        repeated = signature is not None and signature == previous
+        previous = signature
+        if repeated:
+            print("  和上一輪失敗在同樣的地方，下一輪提醒 implementer 換方向")
+            return output + SAME_FAILURE_NUDGE.format(items="、".join(signature[1]))
+        return output
+
     for round_no in range(1, MAX_ROUNDS + 1):
         print(f"\n===== 第 {round_no}/{MAX_ROUNDS} 輪：implementer（{cfg['roles']['implementer']}）實作 {ticket} =====")
         code, reply = run_implementer(ticket, lock, cfg, feedback)
@@ -94,20 +122,20 @@ def main():
             print(f"{ticket}: implementer 回報規格問題，停下來交給使用者")
             sys.exit(3)
         if code != 0:
-            feedback = f"implementer 執行失敗（exit {code}）：{reply[-2000:]}"
+            feedback = failed("implementer", f"implementer 執行失敗（exit {code}）：{reply[-2000:]}")
             continue
 
         print("\n--- 機械式驗收 verify.py ---")
         code, output = run_script("verify.py", ticket)
         if code != 0:
-            feedback = output
+            feedback = failed("verify", output)
             continue
 
         print("\n--- 跨票回歸：其他已完成票的鎖定測試 ---")
         regression = run_regression(ticket)
         if regression:
             print(regression[:2000])
-            feedback = regression
+            feedback = failed("regression", regression)
             continue
         print(f"跨票回歸通過（{len(regression_tickets(ticket))} 張）")
 
@@ -121,7 +149,7 @@ def main():
         if code == 3:
             sys.exit(3)
         if code != 0:
-            feedback = output
+            feedback = failed("review", output)
             continue
 
         files = flow_worktree_changes()

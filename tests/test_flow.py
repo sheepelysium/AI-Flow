@@ -422,6 +422,39 @@ def test_regression_runs_other_finished_locks_without_writing_verdicts(monkeypat
     assert run_ticket.run_regression("T05") == ""
 
 
+def test_same_failure_twice_nudges_the_next_round_to_change_direction(monkeypatch):
+    import run_ticket
+    monkeypatch.setattr(run_ticket, "load_config", lambda: {"roles": {"implementer": "stub"}})
+    monkeypatch.setattr(run_ticket, "read_lock", lambda _: {"tests": ["acceptance/test_t05.py"]})
+    monkeypatch.setattr(run_ticket, "flow_worktree_changes", lambda: [])
+    monkeypatch.setattr(run_ticket, "ticket_path", lambda *_: Path(__file__))
+    monkeypatch.setattr(run_ticket, "git", Mock(return_value=""))
+    monkeypatch.setattr(sys, "argv", ["run_ticket.py", "T05"])
+    monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
+    implementer = Mock(return_value=(0, "改好了"))
+    monkeypatch.setattr(run_ticket, "run_implementer", implementer)
+    rounds = iter([
+        "T05: fail  (3/4 個測試)\n  - test_c2_limit 失敗（0.31s，/tmp/a1）",
+        "T05: fail  (3/4 個測試)\n  - test_c2_limit 失敗（0.47s，/tmp/b9）",   # 同一個測試，耗時與路徑不同
+        "T05: fail  (2/4 個測試)\n  - test_c2_limit 失敗\n  - test_c3_empty 失敗",
+    ])
+    monkeypatch.setattr(run_ticket, "run_script", lambda name, *a: (1, next(rounds)))
+    with pytest.raises(SystemExit) as exc:
+        run_ticket.main()
+    assert exc.value.code == run_ticket.ROUNDS_EXHAUSTED
+    feedbacks = [call.args[3] for call in implementer.call_args_list]
+    assert feedbacks[0] == "" and "失敗在同樣的地方" not in feedbacks[1]
+    assert "失敗在同樣的地方" in feedbacks[2] and "test_c2_limit" in feedbacks[2].split("同樣的地方")[1]
+    assert feedbacks[2].rstrip().endswith("不要重複上一輪的做法。")     # 放在最後，截斷時不會被切掉
+
+
+def test_failure_signature_ignores_noise_and_unknown_failures():
+    import run_ticket
+    assert run_ticket.failure_signature("verify", "test_c1_a 失敗 0.1s") == ("verify", ("test_c1_a",))
+    assert run_ticket.failure_signature("review", "  - 未驗證：2. 第二條\n") == ("review", ("未驗證：2. 第二條",))
+    assert run_ticket.failure_signature("implementer", "exit 1：timeout") is None   # 看不出具體項目就不提醒
+
+
 # ---- 規格檢查只擋在測試本身時，退回 verifier 修正，不停下來等人 ----
 
 def issue(kind, severity="blocker"):

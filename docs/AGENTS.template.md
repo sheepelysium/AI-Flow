@@ -30,7 +30,7 @@
 - `write_acceptance.py` 由 verifier 產生測試和空殼。在暫存目錄驗證每條標準都有實際執行的 `test_c<編號>_`，而且測試在實作前都會失敗。發現已通過的測試就列名退回 verifier。合格後由腳本提交測試和空殼，同一 commit 帶上該票作鎖定依據，再做規格檢查。
 - 規格檢查通過後才可用 `lock_acceptance.py` 建立 `accept/<ticket>`。鎖定前腳本會實際執行一次，對該票的 `acceptance/test_<ticket>.py` 再做同一套機械檢查：每條標準都有 `test_c<編號>_`，而且全部失敗；有測試已經會通過就拒絕鎖定。測試檔不管是怎麼來的都要過這一關。禁止跳過規格檢查或重建、移動及刪除已有的驗收 tag。
 - `verify.py Txx` 取用 `accept/Txx` 的鎖定測試資料，依該 tag 記載的路徑或 pytest node id 驗收目前實作。若有設定外部隱藏測試，另跑該處測試。要驗證跨票回歸，可逐票執行 `verify.py` 檢查各自的鎖定版本。直接跑整個 `acceptance/` 則使用工作區版本，需把專案根目錄與 `src/` 加入 `PYTHONPATH`，並設定 `PYTHONIOENCODING=utf-8`。既有功能的回歸要求寫在背景與目標。
-- `run_ticket.py` 跑實作、機械驗收與審查。機械驗收通過後、審查前，會逐票對其他已完成的票（已鎖定且有 `feat` commit）跑 `verify.py <票> --no-write` 做跨票回歸；任何一張退步就算這輪沒過，把失敗內容交回 implementer 修。驗收 exit 1 時修正再跑，最多三輪，三輪都沒過以 exit 4 結束。審查 exit 3 立即結束這張票並交付 verdict。只有機械驗收與 verifier 審查都有通過證據，才算該票完成。
+- `run_ticket.py` 跑實作、機械驗收與審查。機械驗收通過後、審查前，會逐票對其他已完成的票（已鎖定且有 `feat` commit）跑 `verify.py <票> --no-write` 做跨票回歸；任何一張退步就算這輪沒過，把失敗內容交回 implementer 修。驗收 exit 1 時修正再跑，最多三輪，三輪都沒過以 exit 4 結束。某一輪失敗的測試、回歸失敗的票或審查未驗證的標準和上一輪完全相同時，下一輪的 prompt 會提醒 implementer 換方向。審查 exit 3 立即結束這張票並交付 verdict。只有機械驗收與 verifier 審查都有通過證據，才算該票完成。
 - 實作 agent 不得修改 `acceptance/`、偵測測試環境、把答案寫死或修改流程檔來通過驗收。implementer 與 verifier 設在 `ai-flow.toml` 的 `[roles]`。
 
 ## Git 與使用者同意
