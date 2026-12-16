@@ -225,6 +225,39 @@ def baseline_failures():
     return [t for t in finished if run("verify.py", t, "--no-write") != 0]
 
 
+def push_with_catch_up():
+    """push；因為遠端有新 commit 被拒時，先接上遠端再推。回傳 (是否成功, 成果頁的說明)。
+
+    接上的方式是 merge 不是 rebase：rebase 會改寫這批的 commit，accept/<ticket> 這類 tag 就不在 main 的歷史上了。
+    merge 有衝突就取消；merge 成功但已完成票的鎖定測試沒過（遠端改動和這批合不來）就退回合併前。兩種都交給使用者。
+    起因是 M9 跑 T30 時，另一個 session 推了流程同步，autopilot 最後的 push 被拒而停下來。
+    """
+    pushed = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
+    if pushed.returncode == 0:
+        return True, "完成"
+    upstream = git("rev-parse", "--abbrev-ref", "@{u}", cwd=ROOT, check=False)
+    if not upstream or subprocess.run(["git", "fetch", "-q", upstream.split("/", 1)[0]], cwd=ROOT).returncode != 0:
+        return False, f"失敗（exit {pushed.returncode}），也抓不到上游分支的新 commit"
+    incoming = git("rev-list", "--count", f"HEAD..{upstream}", cwd=ROOT)
+    if incoming == "0":
+        return False, f"失敗（exit {pushed.returncode}），遠端沒有新 commit，不是落後造成的"
+    print(f"\npush 被拒：{upstream} 有 {incoming} 個新 commit，接上後再推", flush=True)
+    merged = subprocess.run(["git", "merge", "--no-edit", "-m",
+                             f"merge: autopilot 接上 {upstream} 的 {incoming} 個新 commit", upstream], cwd=ROOT)
+    if merged.returncode != 0:
+        subprocess.run(["git", "merge", "--abort"], cwd=ROOT)
+        return False, f"失敗：{upstream} 有 {incoming} 個新 commit 和這批衝突，已取消合併，需要你處理"
+    broken = baseline_failures()
+    if broken:
+        git("reset", "-q", "--keep", "ORIG_HEAD", cwd=ROOT)
+        return False, (f"失敗：接上 {upstream} 的 {incoming} 個新 commit 後，{'、'.join(broken)} 的鎖定測試沒過，"
+                       "已退回合併前，需要你處理")
+    again = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
+    if again.returncode != 0:
+        return False, f"失敗：接上 {upstream} 的新 commit 後再推仍然失敗（exit {again.returncode}）"
+    return True, f"完成（先接上 {upstream} 的 {incoming} 個新 commit）"
+
+
 PROBE_TOKEN = "AIFLOW-PROBE-OK"
 PROBE_TIMEOUT = 180
 
@@ -463,15 +496,14 @@ def execute(tickets, dependencies, cfg, push, milestone):
     if push and exit_code == 0 and all(info["status"] in PASS for info in STATE["tickets"].values()):
         try:
             branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=ROOT)
-            pushed = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
-            if pushed.returncode != 0:
-                STATE["push"] = f"失敗（exit {pushed.returncode}）"
+            ok, STATE["push"] = push_with_catch_up()
+            if not ok:
                 exit_code = 1
             else:
-                STATE["push"] = "完成"
-                record(f"| {date.today()} | {', '.join(tickets)} | push 到 {branch}（autopilot 自動） | 開場授權涵蓋；全部 ticket 通過 |")
+                caught_up = STATE["push"].removeprefix("完成")
+                record(f"| {date.today()} | {', '.join(tickets)} | push 到 {branch}（autopilot 自動{caught_up}） | 開場授權涵蓋；全部 ticket 通過 |")
         except (OSError, SystemExit) as exc:
-            STATE["push"] = (f"完成，授權紀錄寫入失敗（{exc}）" if STATE["push"] == "完成"
+            STATE["push"] = (f"{STATE['push']}，授權紀錄寫入失敗（{exc}）" if STATE["push"].startswith("完成")
                              else f"失敗（{exc}）")
             exit_code = 1
     STATE["finished"] = True

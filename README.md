@@ -16,7 +16,7 @@ python scripts/autopilot.py --help
 1. 在目標 Git 專案合併 scripts/、prompts/、ai-flow.toml、docs/ 和 acceptance/ 下的兩份共用設定。先比對同名檔案，保留原有規則與鎖定內容。參考 [規則範本](docs/AGENTS.template.md) 整合到目標專案的 AGENTS.md。
 2. 在 ai-flow.toml 的 [roles] 選擇模型。預設由 Claude 實作、Gemini（agy）驗收。確認兩個 CLI 的登入、實作寫入權限及資料使用授權。使用 Copilot 前先核對 CLI 參數及實際模型供應商。
 3. 依 [票券範本](docs/ticket-範本.md) 建立 tickets/T01.md，列出依賴、輸入及預期結果。將既有行為放入回歸要求，新增驗收案例必須在實作前失敗。先提交設定及票券，保持工作區乾淨。
-4. 確認批次授權後，在目標專案根目錄執行下方範例。這會呼叫外部模型、建立本機提交與驗收標籤，可能消耗額度。預設不推送。只有另獲推送授權才加 --push。
+4. 確認批次授權後，在目標專案根目錄執行下方範例。這會呼叫外部模型、建立本機提交與驗收標籤，可能消耗額度。預設不推送。只有另獲推送授權才加 --push。push 時遠端有別人新推的 commit，會先接上並重跑已完成票的鎖定測試再推；有衝突或測試沒過就不推。
 
 ~~~sh
 python scripts/autopilot.py T01 --milestone M1

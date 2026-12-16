@@ -148,9 +148,9 @@ def test_success_audit_is_written_after_operation(workspace, monkeypatch, push_e
     monkeypatch.setattr(autopilot.subprocess, "run", operations.push)
     assert autopilot.execute(["T01"], {"T01": []}, cfg, True, "M4") == push_exit
     assert [call[0] for call in operations.mock_calls] == (
-        ["stage", "stage", "audit", "stage", "push"] + (["audit"] if push_exit == 0 else []))
+        ["stage", "stage", "audit", "stage", "push"] + (["audit"] if push_exit == 0 else ["push"]))  # 被拒時去抓上游
     assert operations.mock_calls[1].args[0] == "lock_acceptance.py"
-    operations.push.assert_called_once_with(["git", "push", "--no-follow-tags"], cwd=root)
+    assert operations.push.call_args_list[0] == ((["git", "push", "--no-follow-tags"],), {"cwd": root})
 
 
 def test_generated_checks_actual_criterion_names_and_parametrized_passes(workspace, monkeypatch):
@@ -917,3 +917,68 @@ def test_shelve_attempt_saves_changes_to_wip_branch_and_cleans_worktree(tmp_path
     assert "marked.py" in sh("ls-tree", "--name-only", "wip/T01", "src/")
     assert "removed.py" not in sh("ls-tree", "--name-only", "wip/T01", "src/")
     assert autopilot.shelve_attempt("T01") == "工作區沒有留下改動"
+
+
+@pytest.fixture
+def pushed_clone(tmp_path, monkeypatch):
+    """真的 git：一個 bare 遠端、本機 clone（autopilot 的 ROOT），和另一個 clone 代表別的 session。"""
+    def sh(cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                              encoding="utf-8").stdout.strip()
+
+    remote, local, other = tmp_path / "remote.git", tmp_path / "local", tmp_path / "other"
+    sh(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    for clone in (local, other):
+        sh(tmp_path, "clone", "-q", str(remote), str(clone))
+        sh(clone, "config", "user.email", "t@example.com")
+        sh(clone, "config", "user.name", "t")
+        sh(clone, "checkout", "-q", "-b", "main")
+    (local / "shared.txt").write_text("base\n", encoding="utf-8")
+    sh(local, "add", ".")
+    sh(local, "commit", "-q", "-m", "base")
+    sh(local, "push", "-q", "-u", "origin", "main")
+    sh(other, "pull", "-q", "origin", "main")
+    sh(other, "branch", "-q", "--set-upstream-to=origin/main")
+
+    def commit(clone, name, text):
+        (clone / name).write_text(text, encoding="utf-8")
+        sh(clone, "add", name)
+        sh(clone, "commit", "-q", "-m", f"edit {name}")
+
+    monkeypatch.setattr(autopilot, "ROOT", local)
+    monkeypatch.setattr(autopilot, "baseline_failures", Mock(return_value=[]))
+    commit(local, "batch.txt", "這批的成果\n")
+    return local, other, commit, lambda *args: sh(local, *args), lambda *args: sh(remote, *args)
+
+
+def test_push_catches_up_with_unrelated_remote_commits(pushed_clone):
+    local, other, commit, sh_local, sh_remote = pushed_clone
+    commit(other, "flow.py", "別的 session 推的流程同步\n")
+    subprocess.run(["git", "push", "-q"], cwd=other, check=True)
+    batch = sh_local("rev-parse", "HEAD")
+    ok, note = autopilot.push_with_catch_up()
+    assert ok and note == "完成（先接上 origin/main 的 1 個新 commit）"
+    assert sh_remote("rev-parse", "main") == sh_local("rev-parse", "HEAD")
+    assert sh_local("merge-base", "--is-ancestor", batch, "HEAD") == ""   # 這批的 commit 沒被改寫，tag 仍在歷史上
+    assert (local / "flow.py").exists()
+    autopilot.baseline_failures.assert_called_once()
+
+
+def test_push_stops_on_conflict_or_regression_without_pushing(pushed_clone):
+    local, other, commit, sh_local, sh_remote = pushed_clone
+    commit(other, "batch.txt", "別人也改了同一行\n")
+    subprocess.run(["git", "push", "-q"], cwd=other, check=True)
+    before, remote_before = sh_local("rev-parse", "HEAD"), sh_remote("rev-parse", "main")
+    ok, note = autopilot.push_with_catch_up()
+    assert not ok and "衝突" in note and "需要你處理" in note
+    assert sh_local("rev-parse", "HEAD") == before and sh_local("status", "--porcelain") == ""
+    assert sh_remote("rev-parse", "main") == remote_before
+
+    sh_local("reset", "-q", "--hard", "HEAD~1")
+    commit(local, "mine.txt", "這批改別的檔案\n")
+    before = sh_local("rev-parse", "HEAD")
+    autopilot.baseline_failures.return_value = ["T05"]                    # 合併乾淨，但既有功能退步
+    ok, note = autopilot.push_with_catch_up()
+    assert not ok and "T05 的鎖定測試沒過" in note and "已退回合併前" in note
+    assert sh_local("rev-parse", "HEAD") == before and sh_local("status", "--porcelain") == ""
+    assert sh_remote("rev-parse", "main") == remote_before
