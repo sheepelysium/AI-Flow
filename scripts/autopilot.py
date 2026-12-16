@@ -10,6 +10,8 @@
 """
 
 import argparse
+import queue
+import threading
 import html
 import json
 import os
@@ -21,15 +23,18 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
+from _flow import VERIFY_OUTPUT, add_worker_option, map_checks, project_test_error, ticket_worker
 from _flow import (FIX_LOG_HEADING, ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
                    ticket_path)
+
+from runtime import ERRORS, seconds, show_quota, terminate
 
 RECORD = ROOT / "docs" / "授權紀錄.md"
 PROGRESS = ROOT / ".cache" / "進度.html"
 
 # 進度頁的狀態：ticket -> {"stage", "tests", "secs", "status"}
 STATE = {"tickets": {}, "order": [], "started": None, "push": None, "current": None}
-STAGES = ["寫測試", "規格檢查", "鎖定", "實作", "機械驗收", "審查", "完成"]
+STAGES = ["寫測試", "規格檢查", "鎖定", "實作", "機械驗收", "跨票回歸", "審查", "完成"]
 PASS = {"done", "skipped"}
 LABELS = {"done": "完成", "skipped": "已完成過", "stop": "停止", "running": "執行中",
           "pending": "未執行", "blocked": "規格阻塞", "failed": "驗收未通過", "dependency": "依賴未通過"}
@@ -41,6 +46,7 @@ MARKERS = [
     (re.compile(r"規格檢查"), "規格檢查"),
     (re.compile(r"第 (\d)/3 輪"), "實作"),
     (re.compile(r"機械式驗收"), "機械驗收"),
+    (re.compile(r"^--- 跨票回歸"), "跨票回歸"),
     (re.compile(r"審查式驗收"), "審查"),
 ]
 TESTS = re.compile(r"^(T\d+): (pass|fail)\s+\((\d+/\d+) 個測試\)")
@@ -62,7 +68,7 @@ def write_progress():
             f'<span class="dot" style="background:{color if i <= idx else "#30363d"}" title="{st}"></span>'
             for i, st in enumerate(STAGES))
         label = f"▶ {info['stage']}" if status == "running" else LABELS[status]
-        extra = info.get("round") and status == "running" and info["stage"] in ("實作", "機械驗收", "審查")
+        extra = info.get("round") and status == "running" and info["stage"] in ("實作", "機械驗收", "跨票回歸", "審查")
         round_note = f"（第 {info['round']}/3 輪）" if extra else ""  # 不用巢狀同引號 f-string：Python 3.11 不支援
         rows.append(
             f"<tr><td><b>{t}</b></td><td>{dots}<div class='lab' style='color:{color}'>{label}"
@@ -107,14 +113,50 @@ def tests_note(line, ticket):
     return None
 
 
+def watch(proc, ticket, script):
+    """Read continuously while keeping progress alive even for silent child processes."""
+    lines = queue.Queue()
+
+    def read():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    last = time.monotonic()
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=STATE.get("heartbeat", 15))
+            except queue.Empty:
+                label = f"基準回歸 {script}"
+                if ticket:
+                    update(ticket)
+                    label = f"{ticket} {STATE['tickets'][ticket]['stage']}"
+                print(f"[心跳] {label}，已 {time.monotonic()-last:.0f} 秒無輸出", flush=True)
+                continue
+            if line is None:
+                return
+            last = time.monotonic()
+            yield line
+    except BaseException:
+        terminate(proc)
+        raise
+
+
 def run(script, *args):
-    print(f"\n$ python scripts/{script} {' '.join(args)}", flush=True)
+    with VERIFY_OUTPUT:
+        print(f"\n$ python scripts/{script} {' '.join(args)}", flush=True)
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "scripts" / script), *args], cwd=ROOT,
                             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                            start_new_session=os.name != "nt",
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
     ticket = STATE["current"]
-    for line in proc.stdout:
-        sys.stdout.write(line)
+    for line in watch(proc, ticket, script):
+        with VERIFY_OUTPUT:
+            sys.stdout.write(line)
         if ticket is None:
             continue
         for pattern, stage in MARKERS:
@@ -222,7 +264,19 @@ def baseline_failures():
     """
     tags = git("tag", "-l", "accept/*", cwd=ROOT).split()
     finished = [t.split("/", 1)[1] for t in tags if has_feat_commit(t.split("/", 1)[1])]
-    return [t for t in finished if run("verify.py", t, "--no-write") != 0]
+    codes = map_checks(lambda t: run("verify.py", t, "--no-write"), finished)
+    for code in codes:
+        if code in ERRORS:
+            raise SystemExit(code)
+    return [t for t, code in zip(finished, codes, strict=True) if code != 0]
+
+
+def checked_baseline():
+    error = project_test_error(ROOT)
+    if error:
+        print(error, flush=True)
+        return ["tests/"]
+    return baseline_failures()
 
 
 def push_with_catch_up():
@@ -247,10 +301,15 @@ def push_with_catch_up():
     if merged.returncode != 0:
         subprocess.run(["git", "merge", "--abort"], cwd=ROOT)
         return False, f"失敗：{upstream} 有 {incoming} 個新 commit 和這批衝突，已取消合併，需要你處理"
-    broken = baseline_failures()
+    try:
+        broken = checked_baseline()
+    except (SystemExit, OSError):
+        git("reset", "-q", "--keep", "ORIG_HEAD", cwd=ROOT)
+        raise
     if broken:
         git("reset", "-q", "--keep", "ORIG_HEAD", cwd=ROOT)
-        return False, (f"失敗：接上 {upstream} 的 {incoming} 個新 commit 後，{'、'.join(broken)} 的鎖定測試沒過，"
+        kind = "專案測試" if broken == ["tests/"] else "鎖定測試"
+        return False, (f"失敗：接上 {upstream} 的 {incoming} 個新 commit 後，{'、'.join(broken)} 的{kind}沒過，"
                        "已退回合併前，需要你處理")
     again = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
     if again.returncode != 0:
@@ -276,7 +335,8 @@ def agent_failures(cfg):
             name = f"{role}（{cfg['roles'][role]}）"
             try:
                 result = subprocess.run(
-                    [sys.executable, str(ROOT / "scripts" / "run_agent.py"), role, str(prompt_file)],
+                    [sys.executable, str(ROOT / "scripts" / "run_agent.py"), role, str(prompt_file),
+                     "--probe-timeout", str(PROBE_TIMEOUT - 10)],
                     cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
                     stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -300,14 +360,18 @@ def shelve_attempt(ticket):
     if not paths:
         return "工作區沒有留下改動"
     branch = f"wip/{ticket}"
+    suffix = 1
+    while git("branch", "--list", branch, cwd=ROOT):
+        suffix += 1
+        branch = f"wip/{ticket}-{suffix}"
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        for args in (["read-tree", "HEAD"], ["add", "-A", "--", *paths]):
+        for args in (["read-tree", "HEAD"], ["add", "--", *paths]):
             subprocess.run(["git", *args], cwd=ROOT, env=env, check=True, capture_output=True)
         tree = subprocess.run(["git", "write-tree"], cwd=ROOT, env=env, check=True, capture_output=True,
                               encoding="utf-8").stdout.strip()
     commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"wip: {ticket} 未通過的實作（autopilot 保存）", cwd=ROOT)
-    git("update-ref", "-m", f"autopilot: {ticket} 未通過", f"refs/heads/{branch}", commit, cwd=ROOT)
+    git("update-ref", "-m", f"autopilot: {ticket} 未通過", f"refs/heads/{branch}", commit, "", cwd=ROOT)
     in_head = [p for p in paths if git("ls-tree", "--name-only", "HEAD", "--", p, cwd=ROOT)]
     added = [p for p in paths if p not in in_head]
     if added:
@@ -316,6 +380,8 @@ def shelve_attempt(ticket):
             (ROOT / path).unlink(missing_ok=True)
     if in_head:
         git("checkout", "-q", "HEAD", "--", *in_head, cwd=ROOT)
+    if flow_worktree_changes():
+        raise SystemExit(f"已保存 {branch}，工作區仍有其他改動，停止執行")
     return f"改動已存到分支 {branch}（{len(paths)} 個檔案），工作區已還原"
 
 
@@ -335,6 +401,8 @@ def run_ticket_pipeline(ticket, cfg):
             code = run("spec_check.py", ticket, test_path)
         else:
             code = run("write_acceptance.py", ticket, *filter(None, [action]))
+        if code in ERRORS:
+            return "stop", ERRORS[code], code
         if code == 3:
             kept = git("log", "-1", "--format=%h", f"--grep=^test: {ticket} ", cwd=ROOT, check=False)
             kept_note = (f"；測試與空殼的 commit {kept} 保留未還原，由使用者決定修改或還原" if kept else "")
@@ -343,11 +411,15 @@ def run_ticket_pipeline(ticket, cfg):
             return "stop", f"寫測試或規格檢查失敗（exit {code}）", 1
         update(ticket, stage="鎖定")
         code = run("lock_acceptance.py", ticket, test_path)
+        if code in ERRORS:
+            return "stop", ERRORS[code], code
         if code != 0:
             return "stop", f"鎖定失敗（exit {code}）", 1
         record(f"| {date.today()} | {ticket} | 鎖定（autopilot 自動） | 開場授權涵蓋；規格檢查 0 blocker |")
 
     code = run("run_ticket.py", ticket)
+    if code in ERRORS:
+        return "stop", ERRORS[code], code
     if code == 3:
         return "blocked", f"鎖定後實作或審查回報規格問題，見 verdicts/ 與執行輸出；{shelve_attempt(ticket)}", 3
     if code == 4:
@@ -462,7 +534,7 @@ def write_reports(milestone, cfg, elapsed):
 
 
 def execute(tickets, dependencies, cfg, push, milestone):
-    started = time.time()
+    started = cfg.get("_batch_started", time.time())
     STATE.update(started=started, order=tickets, tickets={}, push="未授權" if not push else "未執行",
                  current=None, finished=False)
     for ticket in tickets:
@@ -481,8 +553,9 @@ def execute(tickets, dependencies, cfg, push, milestone):
         STATE["current"] = ticket
         update(ticket, status="running", t0=time.time(), stage="寫測試")
         try:
-            status, note, code = run_ticket_pipeline(ticket, cfg)
-        except (OSError, SystemExit) as exc:
+            with ticket_worker(cfg) as current:
+                status, note, code = run_ticket_pipeline(ticket, current)
+        except (OSError, SystemExit, subprocess.CalledProcessError) as exc:
             status, note, code = "stop", f"流程失敗：{exc}", 1
         stage = "完成" if status in PASS else STATE["tickets"][ticket]["stage"]
         update(ticket, status=status, note=note, stage=stage)
@@ -502,7 +575,7 @@ def execute(tickets, dependencies, cfg, push, milestone):
             else:
                 caught_up = STATE["push"].removeprefix("完成")
                 record(f"| {date.today()} | {', '.join(tickets)} | push 到 {branch}（autopilot 自動{caught_up}） | 開場授權涵蓋；全部 ticket 通過 |")
-        except (OSError, SystemExit) as exc:
+        except (OSError, SystemExit, subprocess.CalledProcessError) as exc:
             STATE["push"] = (f"{STATE['push']}，授權紀錄寫入失敗（{exc}）" if STATE["push"].startswith("完成")
                              else f"失敗（{exc}）")
             exit_code = 1
@@ -521,12 +594,22 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("tickets", nargs="*")
+    parser.add_argument("--quota", action="store_true", help="只查詢模型額度，不執行票或修改 Git")
     parser.add_argument("--pending", action="store_true",
                         help="加上 tickets/ 裡所有還沒完成的票；授權範圍等於當下 tickets/ 的內容")
     parser.add_argument("--milestone", help="報告名稱，預設使用 ticket 編號")
     parser.add_argument("--push", action="store_true")
+    add_worker_option(parser)
     args = parser.parse_args()
     cfg = load_config()
+    cfg["_worker_override"] = args.worker
+    if args.quota:
+        if args.tickets or args.pending or args.push or args.milestone or args.worker:
+            parser.error("--quota 請單獨使用")
+        show_quota([*cfg["roles"].values(), "codex", "gemini"])
+        return
+    STATE["heartbeat"] = seconds(cfg, "heartbeat_seconds", 15)
+    seconds(cfg, "timeout_seconds", 900)
     args.tickets = selected_tickets(args.tickets, args.pending, cfg)
     if not args.tickets:
         if args.pending:
@@ -543,15 +626,19 @@ def main():
     if dirty:
         raise SystemExit("工作目錄有未 commit 的變動，請先處理：\n  " + "\n  ".join(dirty))
 
-    print("開跑前基準回歸：已完成票的鎖定測試", flush=True)
-    broken = baseline_failures()
+    cfg["_batch_started"] = time.time()
+    print("開跑前基準回歸：tests/ 與已完成票的鎖定測試", flush=True)
+    broken = checked_baseline()
     if broken:
         raise SystemExit("開跑前基準回歸沒過，還沒呼叫任何模型：" + "、".join(broken)
                          + "\n先看上面的 pytest 輸出。常見原因是這台電腦缺套件（用 uv sync 後以 uv run 執行），"
                          "或既有功能已經退步。")
 
     print("開跑前檢查：implementer 與 verifier 的 CLI 能不能用", flush=True)
-    unavailable = agent_failures(cfg)
+    with ticket_worker(cfg) as current:
+        if cfg.get("runtime", {}).get("show_quota", False):
+            show_quota(current["roles"].values())
+        unavailable = agent_failures(current)
     if unavailable:
         raise SystemExit("模型 CLI 無法使用，還沒開始任何 ticket：\n"
                          + "\n".join(f"- {name}：{reason}" for name, reason in unavailable)

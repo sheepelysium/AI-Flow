@@ -116,6 +116,8 @@ def try_generated(result, test_path, cfg, criteria):
         code, _, output = run_pytest(work, [test_path], cfg, junit)
         counts = parse_junit(junit)
         errors, _ = precheck_cases(junit, criteria)
+    if code == 124:
+        sys.exit(124)
     if counts["errors"] or code not in (0, 1):
         errors.insert(0, f"測試無法正常收集或執行（exit {code}）：\n{output[-2000:]}")
     return "\n".join(errors) or None, counts["tests"]

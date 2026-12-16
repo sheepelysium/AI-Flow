@@ -78,6 +78,8 @@ def main():
         export_from_ref("HEAD", locked_paths, work)
         # 只收集、不執行，再從輸出算出測試數量
         code, _, output = run_pytest(work, ["--collect-only", "-q", *tests], cfg, work / "collect.xml")
+        if code == 124:
+            sys.exit(124)
         expected = count_collected(output)
         if code != 0 or expected == 0:
             hint = ""
@@ -92,6 +94,8 @@ def main():
             raise SystemExit(f"拒絕鎖定：{ticket} 的「{cfg['spec']['criteria_heading']}」必須有不重複的頂層編號")
         junit = work / "precheck.xml"
         code, _, output = run_pytest(work, tests, cfg, junit)
+        if code == 124:
+            sys.exit(124)
         errors, checked = precheck_cases(junit, criteria, module=f"test_{ticket.lower()}")
         if code not in (0, 1):
             errors.insert(0, f"測試無法正常執行（exit {code}）：\n{output[-2000:]}")

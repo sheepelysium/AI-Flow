@@ -1,11 +1,12 @@
 # AI 開發流程設定。切換 agent 只要改 [roles]。
 
 [roles]
-implementer = "claude"   # claude | codex | copilot
+implementer = "claude"   # claude | codex | copilot（Copilot 僅限完整流程）
 verifier    = "gemini"   # 必須跟 implementer 不同 family，run_agent.py 會檢查
-checker     = "codex"    # lite.py 動工前的規格檢查；同樣必須跟 implementer 不同 family
+checker     = "gemini"    # lite.py 動工前的規格檢查；同樣必須跟 implementer 不同 family
 
 [verify]
+jobs = 4                       # 僅平行跑鎖定回歸。AI_FLOW_JOBS 可設 1～4，外部隱藏測試固定單路
 locked_paths     = ["acceptance"]              # 鎖定後被動到就判定不通過；第一個同時是 --confcutdir
 watch_paths      = ["scripts", "ai-flow.toml"] # 鎖定後有變動只提醒，由人確認
 pytest_config    = "acceptance/pytest.ini"     # 必須放在鎖定路徑內
@@ -32,6 +33,7 @@ implement_args = ["--permission-mode", "acceptEdits"]  # run_ticket.py 當 imple
 [agents.codex]
 family     = "openai"
 cmd        = ["codex", "exec", "-"]
+implement_args = ["--sandbox", "workspace-write"]
 prompt_via = "stdin"
 
 [agents.gemini]
@@ -46,3 +48,8 @@ prompt_via = "arg"
 family     = "github"
 cmd        = ["copilot", "-p", "{prompt}"]
 prompt_via = "arg"
+
+[runtime]
+timeout_seconds = 900    # 單次模型 CLI 呼叫上限，與 pytest 的 timeout 分開
+heartbeat_seconds = 15   # 等待子腳本輸出時的心跳
+show_quota = true        # 開跑前只查本批設定的角色。只提示，不切換帳號或模型

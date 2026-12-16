@@ -1005,9 +1005,11 @@ def test_lite_stops_before_implementation_when_spec_has_blocker(workspace, monke
     monkeypatch.setattr(lite, "run_goal", goal)
     monkeypatch.setattr(sys, "argv", ["lite.py", "T30"])
     monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
-    with pytest.raises(SystemExit) as exc:
-        lite.main()
-    assert exc.value.code == 3
+    monkeypatch.setattr(autopilot, "checked_baseline", lambda: [])
+    monkeypatch.setattr(autopilot, "has_feat_commit", lambda t: False)
+    monkeypatch.setattr(autopilot, "is_locked", lambda t: False)
+    monkeypatch.setattr(lite, "git", Mock(return_value="head"))
+    assert lite.main() == 3
     goal.assert_not_called()                                            # 有 blocker 就不動工
     assert checker.call_args.args[0] == "checker" and "T30 acceptance" in checker.call_args.args[1]
     report = (root / "reports" / "lite-T30.md").read_text(encoding="utf-8")
@@ -1021,14 +1023,76 @@ def test_lite_keeps_last_text_reply_when_goal_ends_on_an_empty_turn(tmp_path, mo
               {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
               {"type": "result", "subtype": "success", "num_turns": 30, "result": ""}]
 
-    def fake_run(cmd, stdout, **_):
-        stdout.write("\n".join(_json.dumps(e, ensure_ascii=False) for e in events) + "\n")
+    def fake_invoke(cmd, root, payload, timeout):
+        assert payload.startswith("/goal ")
+        return 0, "\n".join(_json.dumps(e, ensure_ascii=False) for e in events), ""
 
     monkeypatch.setattr(lite, "ROOT", tmp_path)
     monkeypatch.setattr(lite, "find_executable", lambda name: name)
-    monkeypatch.setattr(lite.subprocess, "run", fake_run)
+    monkeypatch.setattr(lite, "invoke", fake_invoke)
     (tmp_path / "tickets").mkdir()
-    cfg = {"verify": {"locked_paths": ["acceptance"]}}
+    cfg = {"verify": {"locked_paths": ["acceptance"]},
+           "agents": {"claude": {"cmd": ["claude", "-p"], "prompt_via": "stdin"}}}
     result, reply = lite.run_goal("T30", tmp_path / "tickets" / "T30.md", [], 30, cfg, tmp_path / "log.jsonl")
     assert result["num_turns"] == 30
     assert reply == "需要: 你的決定。我維持停止。"     # 最後一輪是空的，仍要拿到更早的回報
+
+
+# 跨票回歸與 Lite 停止條件。模型與 Git 提交均用替身。
+def test_parallel_regression_keeps_ticket_order_and_errors(monkeypatch):
+    from _flow import map_checks
+    from threading import Barrier
+    monkeypatch.setenv("AI_FLOW_JOBS", "2")
+    barrier = Barrier(2, timeout=5)
+
+    def check(t):
+        barrier.wait()
+        return 1 if t == "T02" else 0
+
+    assert map_checks(check, ["T01", "T02"]) == [0, 1]
+    monkeypatch.setenv("AI_FLOW_JOBS", "0")
+    with pytest.raises(SystemExit):
+        map_checks(check, [])
+
+
+def test_project_failure_stops_before_slow_checks(workspace, monkeypatch):
+    import lite
+    root, cfg = workspace
+    fail = Mock(return_value="tests/ failed")
+    monkeypatch.setattr(autopilot, "project_test_error", fail)
+    baseline = Mock(side_effect=AssertionError("unneeded locked checks"))
+    monkeypatch.setattr(autopilot, "baseline_failures", baseline)
+    assert autopilot.checked_baseline() == ["tests/"]
+    monkeypatch.setattr(lite, "ROOT", root)
+    monkeypatch.setattr(lite, "project_test_error", fail)
+    monkeypatch.setattr(lite, "flow_worktree_changes", lambda: [])
+    monkeypatch.setattr(lite, "finished_tickets", baseline)
+    assert lite.post_checks("T03", cfg) == ["tests/ failed"]
+
+
+@pytest.mark.parametrize("result, reply, status", [
+    ({"subtype": "success"}, "需要: 方案衝突", "blocked"),
+    ({"subtype": "success", "result": "  需要：決定"}, "", "blocked"),
+    ({"subtype": "error_max_turns"}, "", "failed"),
+    ({"subtype": "success", "is_error": True}, "有錯", "failed"),
+    ({"subtype": "success"}, "完成", "done"),
+])
+def test_lite_decision_before_checks(workspace, monkeypatch, result, reply, status):
+    import lite
+    root, cfg = workspace
+    cfg["roles"].update(checker="stub", implementer="claude")
+    write_ticket(root, "T35")
+    monkeypatch.setattr(lite, "ROOT", root)
+    monkeypatch.setattr(lite, "ticket_path", autopilot.ticket_path)
+    monkeypatch.setattr(lite, "check_spec", lambda *a: {"issues": [], "summary": "OK"})
+    monkeypatch.setattr(lite, "run_goal", lambda *a: (result, reply))
+    monkeypatch.setattr(lite, "review_changes", lambda *a: {"summary":"OK", "verdict":"pass","issues":[]})
+    changes = iter([[], ["src/a.py"], ["src/a.py"], ["src/a.py"]])
+    monkeypatch.setattr(lite, "flow_worktree_changes", lambda: next(changes))
+    checks, git = Mock(return_value=[]), Mock(return_value="head")
+    monkeypatch.setattr(lite, "post_checks", checks)
+    monkeypatch.setattr(lite, "git", git)
+    assert lite.run_one("T35", cfg, 30)[0] == status
+    assert checks.call_count == (1 if status == "done" else 0)
+    writes = [c.args[0] for c in git.call_args_list if c.args[0] in ("add", "commit")]
+    assert writes == (["add", "commit"] if status == "done" else [])

@@ -1,5 +1,7 @@
 """各流程腳本共用的工具。只用 Python 標準庫（需 3.11+）。"""
 
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -10,9 +12,45 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Lock
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from runtime import ERRORS, classify
+
+
+VERIFY_OUTPUT = Lock()
+
+
+def map_checks(check, tickets):
+    """只平行化獨立的 verify.py --no-write。回傳順序與票序相同。"""
+    verify = load_config().get("verify", {}) if (ROOT / "ai-flow.toml").is_file() else {}
+    value = os.environ.get("AI_FLOW_JOBS", str(verify.get("jobs", 1)))
+    if verify.get("hidden_tests_dir"):
+        value = "1"
+    if value not in ("1", "2", "3", "4"):
+        raise SystemExit("AI_FLOW_JOBS 須為 1 到 4")
+    if len(tickets) < 2 or value == "1":
+        return [check(ticket) for ticket in tickets]
+    with ThreadPoolExecutor(max_workers=int(value)) as pool:
+        return list(pool.map(check, tickets))
+
+
+def project_test_error(root):
+    """Lite 票沒有 accept tag。完整流程也要驗 tests/，先失敗就不用再等逐票回歸。"""
+    if not (root / "tests").is_dir() or not any((root / "tests").rglob("*.py")):
+        return ""
+    try:
+        result = subprocess.run([sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"],
+                                cwd=root, capture_output=True, encoding="utf-8", errors="replace",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=600)
+    except subprocess.TimeoutExpired:
+        print("tests/ 執行逾時（600 秒）", file=sys.stderr)
+        raise SystemExit(124)
+    if result.returncode:
+        return f"tests/ 沒有全部通過（exit {result.returncode}）\n" + (result.stdout + result.stderr)[-1500:]
+    return ""
 
 
 def git_bytes(*args, cwd=None, check=True) -> bytes:
@@ -49,7 +87,7 @@ def flow_worktree_changes():
             paths.extend((path, next(entries)))
         elif not path.startswith("verdicts/") and not (
             entry[:2] in ("??", " M")
-            and re.fullmatch(r"reports/(?:(?:里程碑成果|決定清單)-[\w-]+|lite-T\d+)\.md", path)
+            and re.fullmatch(r"reports/(?:(?:里程碑成果|決定清單)-[\w-]+|lite-T\d+|待決定)\.md", path)
         ):
             paths.append(path)
     return paths
@@ -57,7 +95,42 @@ def flow_worktree_changes():
 
 def load_config():
     with open(ROOT / "ai-flow.toml", "rb") as f:
-        return tomllib.load(f)
+        cfg = tomllib.load(f)
+    worker = os.environ.get("AI_FLOW_TICKET_WORKER")
+    if worker:
+        if worker not in ("claude", "codex", "copilot"):
+            raise SystemExit("未知的實作者：" + worker)
+        cfg["roles"]["implementer"] = worker
+    return cfg
+
+
+def add_worker_option(parser, lite=False):
+    choices = ("claude", "codex") if lite else ("claude", "codex", "copilot")
+    parser.add_argument("--worker", choices=choices,
+                        help="本批固定實作者。省略時每票讀取 git config --local aiFlow.worker")
+
+
+@contextmanager
+def ticket_worker(cfg):
+    """在票與票之間切換，子程序與重試沿用同一個實作者。"""
+    if "_worker_override" not in cfg:
+        yield cfg
+        return
+    worker = cfg["_worker_override"] or git("config", "--local", "--get", "aiFlow.worker",
+                                            cwd=ROOT, check=False) or cfg["roles"].get("implementer", "claude")
+    if worker not in ("claude", "codex", "copilot"):
+        raise SystemExit(f"無效的 aiFlow.worker：{worker}")
+    current = dict(cfg, roles=dict(cfg["roles"], implementer=worker))
+    previous = os.environ.get("AI_FLOW_TICKET_WORKER")
+    os.environ["AI_FLOW_TICKET_WORKER"] = worker
+    try:
+        print(f"實作 {worker} / 檢查 {current['roles']['verifier']}", flush=True)
+        yield current
+    finally:
+        if previous is None:
+            os.environ.pop("AI_FLOW_TICKET_WORKER", None)
+        else:
+            os.environ["AI_FLOW_TICKET_WORKER"] = previous
 
 
 def tag_name(ticket):
@@ -274,5 +347,14 @@ def ask_agent(role, prompt, schema, cwd=None):
             cmd += ["--cwd", str(cwd)]
         result = subprocess.run(cmd, cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
-        raise SystemExit(f"{role} 執行失敗（exit {result.returncode}）：\n{result.stderr}")
-    return extract_json(result.stdout)
+        print(f"{role} 執行失敗：{result.stderr}", file=sys.stderr)
+        sys.exit(result.returncode if result.returncode in ERRORS else 70)
+    try:
+        reply = extract_json(result.stdout)
+    except SystemExit:
+        sys.exit(classify(1, result.stdout))
+    if not isinstance(reply, dict):
+        sys.exit(70)
+    if reply.get("status") in ("ERROR", "error", "FAILED") or reply.get("is_error") is True:
+        sys.exit(classify(1, result.stdout))
+    return reply

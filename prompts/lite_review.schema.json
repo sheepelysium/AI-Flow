@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticket", "verdict", "summary", "issues"],
+  "properties": {
+    "ticket": {"type": "string"},
+    "verdict": {"type": "string", "enum": ["pass", "fail"]},
+    "summary": {"type": "string"},
+    "issues": {"type": "array", "items": {"type": "string"}}
+  }
+}

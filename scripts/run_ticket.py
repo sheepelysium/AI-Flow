@@ -16,6 +16,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from runtime import ERRORS
+from _flow import VERIFY_OUTPUT, map_checks, project_test_error
 from _flow import ROOT, flow_worktree_changes, git, load_config, read_lock, ticket_path
 
 MAX_ROUNDS = 3
@@ -42,7 +44,10 @@ def run_script(name, *args):
     result = subprocess.run([sys.executable, str(ROOT / "scripts" / name), *args], cwd=ROOT,
                             capture_output=True, encoding="utf-8", errors="replace")
     output = result.stdout + result.stderr
-    print(output.rstrip())
+    with VERIFY_OUTPUT:
+        print(output.rstrip())
+    if result.returncode in ERRORS:
+        sys.exit(result.returncode)
     return result.returncode, output
 
 
@@ -56,8 +61,9 @@ def regression_tickets(ticket):
 def run_regression(ticket):
     """commit 前逐票跑其他已完成票的鎖定測試。回傳失敗說明，全部通過回傳空字串。"""
     failed = []
-    for other in regression_tickets(ticket):
-        code, output = run_script("verify.py", other, "--no-write")
+    others = regression_tickets(ticket)
+    results = map_checks(lambda t: run_script("verify.py", t, "--no-write"), others)
+    for other, (code, output) in zip(others, results, strict=True):
         if code != 0:
             failed.append(f"### {other}\n{output[-1500:]}")
     if not failed:
@@ -118,12 +124,11 @@ def main():
     for round_no in range(1, MAX_ROUNDS + 1):
         print(f"\n===== 第 {round_no}/{MAX_ROUNDS} 輪：implementer（{cfg['roles']['implementer']}）實作 {ticket} =====")
         code, reply = run_implementer(ticket, lock, cfg, feedback)
+        if code:
+            sys.exit(code if code in ERRORS else 70)
         if reply.lstrip().startswith(SPEC_ISSUE_PREFIX):
             print(f"{ticket}: implementer 回報規格問題，停下來交給使用者")
             sys.exit(3)
-        if code != 0:
-            feedback = failed("implementer", f"implementer 執行失敗（exit {code}）：{reply[-2000:]}")
-            continue
 
         print("\n--- 機械式驗收 verify.py ---")
         code, output = run_script("verify.py", ticket)
@@ -131,8 +136,8 @@ def main():
             feedback = failed("verify", output)
             continue
 
-        print("\n--- 跨票回歸：其他已完成票的鎖定測試 ---")
-        regression = run_regression(ticket)
+        print("\n--- 跨票回歸：tests/ 與其他已完成票的鎖定測試 ---")
+        regression = project_test_error(ROOT) or run_regression(ticket)
         if regression:
             print(regression[:2000])
             feedback = failed("regression", regression)

@@ -1,7 +1,7 @@
 """用「角色」呼叫 agent，讓流程腳本不必知道現在用的是哪一家。
 
 用法：python scripts/run_agent.py <implementer|verifier> <prompt 檔> [--schema 檔] [--cwd 資料夾] [額外參數 ...]
-  agent 的回覆直接輸出到 stdout，exit code 跟著 agent。
+  agent 的回覆直接輸出到 stdout，工具錯誤轉為流程錯誤碼。
   --schema  輸出要符合的 JSON Schema 檔；會填進指令裡的 "{schema}"。
             沒給的話，"{schema}" 和它前面那個參數（例如 --json-schema）會一起拿掉。
   --cwd     agent 執行的資料夾，預設是專案根目錄。
@@ -13,11 +13,11 @@
 import argparse
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 from _flow import ROOT, load_config
+from runtime import ERRORS, classify, invoke, seconds
 
 
 def build_command(template, prompt, schema):
@@ -50,6 +50,7 @@ def main():
     parser.add_argument("role")
     parser.add_argument("prompt_file", type=Path)
     parser.add_argument("--schema")
+    parser.add_argument("--probe-timeout", type=int)
     parser.add_argument("--cwd", default=str(ROOT))
     args, extra = parser.parse_known_args()
 
@@ -76,11 +77,19 @@ def main():
     if executable is None:
         raise SystemExit(f"找不到指令 {cmd[0]}（角色 {args.role} → {roles[args.role]}）")
 
-    result = subprocess.run(
-        [executable, *cmd[1:]], cwd=args.cwd,
-        input=prompt if via_stdin else None, encoding="utf-8",
-    )
-    sys.exit(result.returncode)
+    timeout = seconds(cfg, "timeout_seconds", 900)
+    if args.probe_timeout:
+        timeout = min(timeout, args.probe_timeout)
+    try:
+        code, out, err = invoke([executable, *cmd[1:]], args.cwd, prompt if via_stdin else "", timeout)
+    except OSError as exc:
+        print(f"CLI 無法啟動：{exc}", file=sys.stderr)
+        sys.exit(70)
+    if code:
+        status = classify(code, out + "\n" + err)
+        print(f"{roles[args.role]}：{ERRORS[status]}（CLI exit {code}）", file=sys.stderr)
+        sys.exit(status)
+    sys.stdout.write(out)
 
 
 if __name__ == "__main__":

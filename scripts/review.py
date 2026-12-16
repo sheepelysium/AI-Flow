@@ -30,7 +30,8 @@ def main():
     template = (ROOT / "prompts" / "verify_review.md").read_text(encoding="utf-8")
     verdict = ask_agent("verifier", template.replace("<ticket>", ticket), "acceptance/verdict.schema.json")
     if verdict.get("ticket") != ticket or verdict.get("verdict") not in ("pass", "fail"):
-        raise SystemExit(f"verdict 格式不符：\n{json.dumps(verdict, ensure_ascii=False)[:1000]}")
+        print("verdict 格式不符", file=sys.stderr)
+        sys.exit(70)
 
     out_file = verdict_dir / f"{ticket}.json"
     out_file.write_text(json.dumps(verdict, ensure_ascii=False, indent=2), encoding="utf-8")

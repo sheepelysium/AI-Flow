@@ -149,6 +149,8 @@ def main():
         print("  pytest 沒有正常執行，輸出結尾：\n" + "\n".join("    " + line for line in output[-1500:].splitlines()))
     if watch_changed:
         print(f"  ! 鎖定後流程腳本有變動，請人工確認：{', '.join(watch_changed)}")
+    if exit_code == 124 or (hidden and hidden["exit_code"] == 124):
+        sys.exit(124)
     sys.exit(1 if reasons else 0)
 
 
