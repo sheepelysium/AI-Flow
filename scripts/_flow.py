@@ -42,12 +42,19 @@ def project_test_error(root):
     if not (root / "tests").is_dir() or not any((root / "tests").rglob("*.py")):
         return ""
     try:
-        result = subprocess.run([sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"],
+        cmd = [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
+        config = root / "ai-flow.toml"
+        if config.is_file() and tomllib.loads(config.read_text(encoding="utf-8")).get("learning"):
+            cmd = [sys.executable, str(root / "scripts" / "_baseline.py")]
+        result = subprocess.run(cmd,
                                 cwd=root, capture_output=True, encoding="utf-8", errors="replace",
                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=600)
     except subprocess.TimeoutExpired:
         print("tests/ 執行逾時（600 秒）", file=sys.stderr)
         raise SystemExit(124)
+    waiting = re.search(r"^WAITING_FOR_LEARNER=(\d+)$", result.stdout, re.M)
+    if waiting:
+        print(f"有 {waiting[1]} 項人工練習待完成，僅一般回歸通過")
     if result.returncode:
         return f"tests/ 沒有全部通過（exit {result.returncode}）\n" + (result.stdout + result.stderr)[-1500:]
     return ""

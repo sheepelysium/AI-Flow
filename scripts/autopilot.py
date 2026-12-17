@@ -24,6 +24,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import _delivery
+import _project
 from _flow import VERIFY_OUTPUT, add_worker_option, map_checks, project_test_error, ticket_worker
 from _flow import (FIX_LOG_HEADING, ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
                    ticket_path)
@@ -37,7 +38,7 @@ PROGRESS = ROOT / ".cache" / "進度.html"
 STATE = {"tickets": {}, "order": [], "started": None, "push": None, "current": None}
 STAGES = ["寫測試", "規格檢查", "鎖定", "實作", "機械驗收", "跨票回歸", "審查", "完成"]
 PASS = {"done", "skipped"}
-LABELS = {"done": "完成", "skipped": "已完成過", "stop": "停止", "running": "執行中",
+LABELS = {"waiting": "等待前置條件", "done": "完成", "skipped": "已完成過", "stop": "停止", "running": "執行中",
           "pending": "未執行", "blocked": "規格阻塞", "failed": "驗收未通過", "dependency": "依賴未通過"}
 BLOCKING = {"blocked", "failed"}  # 只擋這張票和依賴它的票，其他票照跑
 TICKET_ID = r"T\d+"
@@ -579,8 +580,15 @@ def execute(tickets, dependencies, cfg, push, milestone):
                                     "note": "批次停止，尚未執行"}
     write_progress()
 
+    waits = cfg.get("_waits")
+    if waits is None:
+        waits = _project.gates(ROOT, cfg, tickets, has_feat_commit)
     exit_code = 0
     for ticket in tickets:
+        if ticket in waits:
+            update(ticket, status="waiting", stage="等待", note=waits[ticket])
+            exit_code = exit_code or 3
+            continue
         waiting = [dep for dep in dependencies[ticket]
                    if dep in STATE["tickets"] and STATE["tickets"][dep]["status"] not in PASS]
         if waiting:
@@ -673,6 +681,14 @@ def main():
                          + "\n先看上面的 pytest 輸出。常見原因是這台電腦缺套件（用 uv sync 後以 uv run 執行），"
                          "或既有功能已經退步。")
 
+    if any(k in cfg for k in ("learning", "jobs", "handoff")):
+        waits = cfg["_waits"] = _project.gates(ROOT, cfg, args.tickets, has_feat_commit)
+        held = set(waits)
+        for t in args.tickets:
+            if held.intersection(dependencies[t]):
+                held.add(t)
+        if waits and all(t in held or has_feat_commit(t) for t in args.tickets):
+            sys.exit(execute(args.tickets, dependencies, cfg, args.push, milestone))
     print("開跑前檢查：implementer 與 verifier 的 CLI 能不能用", flush=True)
     with ticket_worker(cfg) as current:
         if cfg.get("runtime", {}).get("show_quota", False):

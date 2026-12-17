@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 from runtime import ERRORS
+import _project
 from _flow import VERIFY_OUTPUT, map_checks, project_test_error
 from _flow import ROOT, flow_worktree_changes, git, load_config, read_lock, ticket_path
 
@@ -75,6 +76,7 @@ def run_regression(ticket):
 def run_implementer(ticket, lock, cfg, feedback):
     prompt = (ROOT / "prompts" / "implement.md").read_text(encoding="utf-8")
     prompt = prompt.replace("<ticket>", ticket).replace("<tests>", "、".join(f"`{t}`" for t in lock["tests"]))
+    prompt += _project.instructions(cfg)
     if feedback:
         prompt += f"\n\n## 上一輪驗收沒有通過\n\n```\n{feedback[-4000:]}\n```\n"
     agent = cfg["agents"][cfg["roles"]["implementer"]]
@@ -99,6 +101,9 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     ticket = sys.argv[1]
     cfg = load_config()
+    waits = _project.gates(ROOT, cfg, [ticket], lambda _: False)
+    if waits:
+        raise SystemExit(waits[ticket])
     lock = read_lock(ticket)
     dirty = flow_worktree_changes()
     if dirty:
@@ -124,6 +129,8 @@ def main():
     for round_no in range(1, MAX_ROUNDS + 1):
         print(f"\n===== 第 {round_no}/{MAX_ROUNDS} 輪：implementer（{cfg['roles']['implementer']}）實作 {ticket} =====")
         code, reply = run_implementer(ticket, lock, cfg, feedback)
+        if cfg.get("learning") or cfg.get("handoff"):
+            _project.guard(ROOT, cfg, flow_worktree_changes())
         if code:
             sys.exit(code if code in ERRORS else 70)
         if reply.lstrip().startswith(SPEC_ISSUE_PREFIX):
@@ -158,6 +165,7 @@ def main():
             continue
 
         files = flow_worktree_changes()
+        _project.guard(ROOT, cfg, files)
         verdicts = [f"verdicts/{ticket}.{kind}" for kind in ("json", "machine.json", "spec.json", "spec.md")
                     if (ROOT / "verdicts" / f"{ticket}.{kind}").exists()]
         git("add", "--", *files, *verdicts, cwd=ROOT)

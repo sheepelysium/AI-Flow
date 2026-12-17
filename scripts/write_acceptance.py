@@ -28,6 +28,8 @@ import ast
 import json
 import subprocess
 import sys
+
+import _project
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -102,6 +104,8 @@ def try_generated(result, test_path, cfg, criteria):
     """在實作前執行測試，回傳 (錯誤訊息或 None, 實際執行的測試數)。"""
     error = check_tests(result.get("test_code", ""))
     for shell in result.get("shells", []):
+        if shell["path"] in _project.protected(cfg):
+            return "不可建立保留給使用者的檔案", 0
         error = error or check_shell(shell["path"], shell["code"])
     if error:
         return error, 0

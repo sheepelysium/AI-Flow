@@ -94,3 +94,39 @@ python scripts/autopilot.py --quota
 | 124 | 執行逾時 | 檢查工作區與時間上限 |
 
 模型 CLI 以失敗訊息分類。上述錯誤會停止批次，不會交給實作者重寫，也不會推送。既有的規格檢查、測試修正及正常驗收重試仍照原流程。若中斷留下未提交變更，先確認內容再重新授權執行。監控僅涵蓋 AI Flow 腳本，專案業務程式直接呼叫的模型需另外處理。
+
+## 從既有專案接手
+
+先比對同名檔案，安裝 scripts、prompts、acceptance 共用檔與設定。保留原專案的學習規則。將 .cache/ 加入忽略清單。舊功能沿用 Git 歷史和現有 tests/，只為尚未交付的工作開票。不偽造 feat 或驗收標籤。
+
+`python scripts/handoff.py` 檢查基準、工作區、現有測試、練習和票券依賴。即使有未提交工作也能盤點。加 `--check` 會執行測試及鎖定回歸，並列出待本人完成的項目。退出 0 表示一般回歸沒有失敗，仍需核對 waiting 和 changes。批次仍要求乾淨的 Git 工作區。以下是選用的 ai-flow.toml 設定，revision 換成實際的完整 Git SHA。
+
+```toml
+[handoff]
+revision = "完整的歷史提交 SHA"
+evidence = ["reports/M1.md"]
+protected = ["DEV_SPEC.md"]
+
+[learning.step]
+file = "src/step.py"
+test = "tests/test_step.py"
+
+[jobs.train]
+script = "train.py"
+requires = ["step"]
+inputs = ["src/step.py"]
+outputs = ["results/history.json"]
+timeout_seconds = 86400
+heartbeat_seconds = 15
+# 支援續跑的程式才加下面兩行
+# checkpoint = "results/last.pt"
+# resume_args = ["--resume", "results/last.pt"]
+```
+
+在票首依賴欄下加 `需要練習: step` 或 `需要任務: train`，各欄可用逗號列多個名稱。兩種流程均將未達條件的票及下游留待下次，獨立票繼續，本批不推送。作業要本人移除 TODO(human) 且專用測試通過。一般回歸只容許指定測試呼叫指定檔案、從該檔案直接拋出以 TODO(human) 開頭的 NotImplementedError。原始 pytest 不變。受保護檔案和作業不得交給實作者改。這是提交流程檢查，無法隔離任意程序寫檔。
+
+## 獨立長任務
+
+以 `python scripts/jobs.py check train` 做前置檢查。取得當次授權後使用 `start train` 背景執行或 `run train` 前景執行。任務只由明確指令啟動，沒有模型呼叫。用 `status train` 查詢心跳、退出碼和日誌，`stop train` 通知監控程序終止子程序樹。結果保留於 .cache/jobs/train/，勿提交。心跳證明監控存活，實際進度請看任務日誌。同名任務不能並行。監控意外中斷時先確認原子程序是否仍在執行。
+
+有 checkpoint 且任務程式本身支援時，可用 `resume train` 從中斷處接續。既有成果會阻止全新執行。程式、設定、inputs 內容或 outputs 大小及修改時間有異動，原有成功狀態不再滿足票券。home_only=true 時需在指定訓練機以本機 Git 設定 aiFlow.trainingHost 為該機 hostname。正式機限制是避免誤操作的設定，並非權限邊界。
