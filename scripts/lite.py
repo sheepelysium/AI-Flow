@@ -278,6 +278,21 @@ def write_pending(results, blockers, push_note):
     return out
 
 
+def update_retry_report(tickets, note):
+    """只更新同批報告的推送狀態，保留原實作結果及耗時。"""
+    path = ROOT / "reports" / "待決定.md"
+    if not path.exists() or note == "已同步":
+        return
+    content = path.read_text(encoding="utf-8")
+    reported = set(re.findall(r"^## (T\d+)　(?:完成|已完成)$", content, re.MULTILINE))
+    if not reported or not reported <= set(tickets) or len(re.findall(r"^## ", content, re.M)) != len(reported):
+        return
+    updated = re.sub(r"^(\d{4}-\d\d-\d\d \d\d:\d\d · Push ).*$",
+                     lambda m: m[1] + note, content, count=1, flags=re.MULTILINE)
+    if updated != content:
+        path.write_text(updated, encoding="utf-8")
+
+
 def run_batch(tickets, cfg, max_turns, push=False):
     deps = autopilot.preflight(tickets, cfg)
     dirty = flow_worktree_changes()
@@ -340,11 +355,11 @@ def run_batch(tickets, cfg, max_turns, push=False):
         print(f"{ticket} {LABELS[status]} {note}", flush=True)
 
     push_note = "未授權" if not push else "未執行"
-    if push and code == 0 and any(s == "done" for s, _ in results.values()):
+    if push and code == 0:
         if flow_worktree_changes():
             code, push_note = 1, "工作區有變動，未推送"
         else:
-            ok, push_note = autopilot.push_with_catch_up()
+            ok, push_note = autopilot.push_with_catch_up(tickets)
             if not ok:
                 code = 1
     print("批次報告", write_pending(results, blockers, push_note))
@@ -372,6 +387,8 @@ def main():
         return 0
     cfg["_worker_override"] = args.worker
     tickets = autopilot.selected_tickets(args.tickets, args.pending, cfg)
+    if args.push and (args.pending or tickets) and all(autopilot.has_feat_commit(t) for t in tickets):
+        return autopilot.retry_delivery(cfg, tickets, on_result=update_retry_report)
     if not tickets:
         if args.pending:
             print("沒有未完成的票")

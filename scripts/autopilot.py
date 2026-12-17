@@ -23,6 +23,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
+import _delivery
 from _flow import VERIFY_OUTPUT, add_worker_option, map_checks, project_test_error, ticket_worker
 from _flow import (FIX_LOG_HEADING, ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
                    ticket_path)
@@ -279,42 +280,78 @@ def checked_baseline():
     return baseline_failures()
 
 
-def push_with_catch_up():
-    """push；因為遠端有新 commit 被拒時，先接上遠端再推。回傳 (是否成功, 成果頁的說明)。
-
-    接上的方式是 merge 不是 rebase：rebase 會改寫這批的 commit，accept/<ticket> 這類 tag 就不在 main 的歷史上了。
-    merge 有衝突就取消；merge 成功但已完成票的鎖定測試沒過（遠端改動和這批合不來）就退回合併前。兩種都交給使用者。
-    起因是 M9 跑 T30 時，另一個 session 推了流程同步，autopilot 最後的 push 被拒而停下來。
-    """
-    pushed = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
-    if pushed.returncode == 0:
-        return True, "完成"
-    upstream = git("rev-parse", "--abbrev-ref", "@{u}", cwd=ROOT, check=False)
-    if not upstream or subprocess.run(["git", "fetch", "-q", upstream.split("/", 1)[0]], cwd=ROOT).returncode != 0:
-        return False, f"失敗（exit {pushed.returncode}），也抓不到上游分支的新 commit"
-    incoming = git("rev-list", "--count", f"HEAD..{upstream}", cwd=ROOT)
-    if incoming == "0":
-        return False, f"失敗（exit {pushed.returncode}），遠端沒有新 commit，不是落後造成的"
-    print(f"\npush 被拒：{upstream} 有 {incoming} 個新 commit，接上後再推", flush=True)
-    merged = subprocess.run(["git", "merge", "--no-edit", "-m",
-                             f"merge: autopilot 接上 {upstream} 的 {incoming} 個新 commit", upstream], cwd=ROOT)
-    if merged.returncode != 0:
-        subprocess.run(["git", "merge", "--abort"], cwd=ROOT)
-        return False, f"失敗：{upstream} 有 {incoming} 個新 commit 和這批衝突，已取消合併，需要你處理"
+def push_with_catch_up(tickets=None, *, full=False):
     try:
-        broken = checked_baseline()
-    except (SystemExit, OSError):
-        git("reset", "-q", "--keep", "ORIG_HEAD", cwd=ROOT)
-        raise
-    if broken:
-        git("reset", "-q", "--keep", "ORIG_HEAD", cwd=ROOT)
-        kind = "專案測試" if broken == ["tests/"] else "鎖定測試"
-        return False, (f"失敗：接上 {upstream} 的 {incoming} 個新 commit 後，{'、'.join(broken)} 的{kind}沒過，"
-                       "已退回合併前，需要你處理")
-    again = subprocess.run(["git", "push", "--no-follow-tags"], cwd=ROOT)
-    if again.returncode != 0:
-        return False, f"失敗：接上 {upstream} 的新 commit 後再推仍然失敗（exit {again.returncode}）"
-    return True, f"完成（先接上 {upstream} 的 {incoming} 個新 commit）"
+        return _delivery.push(ROOT, checked_baseline, tickets, full)
+    except (SystemExit, ValueError, OSError) as exc:
+        return False, f"推送未確認：{exc}"
+
+
+def commit_reports(paths, kind, milestone, tickets):
+    files = [p.relative_to(ROOT).as_posix() for p in paths]
+    title = f"docs: AI-Flow {kind} {milestone} {','.join(tickets)}"
+    git("add", "--", *files, cwd=ROOT)
+    git("commit", "-q", "-m", title, "--", *files, cwd=ROOT)
+
+
+def deliver_reports(tickets, milestone, summary):
+    ok, note = push_with_catch_up(tickets, full=True)
+    if not ok:
+        return False, note
+    # 第一階段成功後才寫入證據。第二次只補送報告的狀態與成功紀錄。
+    sha = git("rev-parse", "HEAD", cwd=ROOT)
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=ROOT)
+    status = f"成果已核對 {sha}"
+    content = summary.read_text(encoding="utf-8")
+    marker = " · push 待核對" if " · push 待核對" in content else " · push 未授權"
+    if marker not in content:
+        return False, "成果頁狀態不符，請人工確認"
+    summary.write_text(content.replace(marker, " · push " + status, 1), encoding="utf-8")
+    with RECORD.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(f"| {date.today()} | {', '.join(tickets)} | push 到 {branch}（autopilot 自動） | "
+                f"開場授權涵蓋，全部 ticket 通過，{status} |\n")
+    commit_reports([summary, RECORD], "receipt", milestone, tickets)
+    synced, final = push_with_catch_up(tickets, full=True)
+    if not synced:
+        return False, f"{status}，收尾未同步：{final}"
+    return True, f"{note}，授權紀錄與報告已核對"
+
+
+def retry_delivery(cfg, tickets, *, full=False, milestone=None, on_result=None):
+    """沒有新票時，補推已完成的票。沒有 --push 就不會進入。"""
+    if flow_worktree_changes():
+        raise SystemExit("工作目錄有未 commit 的變動，不能補推")
+    if tickets:
+        preflight(tickets, cfg)
+    else:
+        folder = ticket_path("T0", cfg).parent
+        tickets = [p.stem for p in folder.glob("*.md") if re.fullmatch(TICKET_ID, p.stem)]
+    if not all(has_feat_commit(t) for t in tickets):
+        raise SystemExit("仍有未完成的票，不能補推")
+    if checked_baseline():
+        raise SystemExit("基準回歸失敗，不補推")
+    if flow_worktree_changes():
+        raise SystemExit("基準回歸期間工作區有變動，不補推")
+    if full:
+        title = git("log", "-1", "--first-parent", "--no-merges", "--format=%s", cwd=ROOT)
+        pending = re.fullmatch(r"docs: AI-Flow reports ([\w-]+) (T\d+(?:,T\d+)*)", title)
+        if pending:
+            batch = pending[2].split(",")
+            if not set(batch) <= set(tickets) or (milestone and milestone != pending[1]):
+                raise SystemExit("待收尾的里程碑與本次授權不符")
+            summary = ROOT / "reports" / f"里程碑成果-{pending[1]}.md"
+            decisions = ROOT / "reports" / f"決定清單-{pending[1]}.md"
+            paths = [p.relative_to(ROOT).as_posix() for p in (summary, decisions)]
+            if git("status", "--porcelain", "--", *paths, cwd=ROOT):
+                raise SystemExit("本機報告有未提交變動，請確認後再補推")
+            ok, note = deliver_reports(batch, pending[1], summary)
+            print("補推", note)
+            return 0 if ok else 1
+    ok, note = push_with_catch_up(tickets, full=full)
+    if on_result:
+        on_result(tickets, note)
+    print("補推", note)
+    return 0 if ok else 1
 
 
 PROBE_TOKEN = "AIFLOW-PROBE-OK"
@@ -566,22 +603,22 @@ def execute(tickets, dependencies, cfg, push, milestone):
         if status in BLOCKING:
             exit_code = exit_code or code
 
-    if push and exit_code == 0 and all(info["status"] in PASS for info in STATE["tickets"].values()):
+    ready = exit_code == 0 and all(info["status"] in PASS for info in STATE["tickets"].values())
+    if ready and push:
+        STATE["push"] = "待核對"
+    summary, decisions = write_reports(milestone, cfg, time.time() - started)
+    if ready:
         try:
-            branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=ROOT)
-            ok, STATE["push"] = push_with_catch_up()
-            if not ok:
-                exit_code = 1
-            else:
-                caught_up = STATE["push"].removeprefix("完成")
-                record(f"| {date.today()} | {', '.join(tickets)} | push 到 {branch}（autopilot 自動{caught_up}） | 開場授權涵蓋；全部 ticket 通過 |")
+            commit_reports([summary, decisions], "reports", milestone, tickets)
+            if push:
+                ok, STATE["push"] = deliver_reports(tickets, milestone, summary)
+                if not ok:
+                    exit_code = 1
         except (OSError, SystemExit, subprocess.CalledProcessError) as exc:
-            STATE["push"] = (f"{STATE['push']}，授權紀錄寫入失敗（{exc}）" if STATE["push"].startswith("完成")
-                             else f"失敗（{exc}）")
+            STATE["push"] = f"收尾失敗，保留現場（{exc}）"
             exit_code = 1
     STATE["finished"] = True
     write_progress()
-    summary, decisions = write_reports(milestone, cfg, time.time() - started)
     print(f"\n里程碑成果：{summary.relative_to(ROOT)}")
     print(f"決定清單：{decisions.relative_to(ROOT)}")
     for ticket, info in STATE["tickets"].items():
@@ -611,6 +648,8 @@ def main():
     STATE["heartbeat"] = seconds(cfg, "heartbeat_seconds", 15)
     seconds(cfg, "timeout_seconds", 900)
     args.tickets = selected_tickets(args.tickets, args.pending, cfg)
+    if args.push and (args.pending or args.tickets) and all(has_feat_commit(t) for t in args.tickets):
+        sys.exit(retry_delivery(cfg, args.tickets, full=True, milestone=args.milestone))
     if not args.tickets:
         if args.pending:
             print("tickets/ 裡沒有未完成的票")

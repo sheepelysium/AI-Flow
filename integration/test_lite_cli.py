@@ -135,3 +135,26 @@ def test_service_failure_no_next_ticket(cli, tmp_path, scenario, worker, status)
     assert git("log", "-1", "--format=%s") == "short timeout"
     if scenario == "timeout":
         assert "心跳" in result.stdout
+
+
+def test_completed_batch_retries_push_without_worker_calls(cli, tmp_path):
+    git, run = cli
+    remote = tmp_path.parent / (tmp_path.name + "-bare.git")
+    git("init", "--bare", "-q", str(remote))
+    git("remote", "add", "origin", str(remote))
+    branch = git("branch", "--show-current")
+    git("push", "-qu", "origin", branch)
+    hook = remote / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    assert run("fixed", "T01", "--push").returncode == 1
+    head = git("rev-parse", "HEAD")
+    assert git("log", "-1", "--format=%s").startswith("feat: T01 ")
+    calls = tmp_path / ".cache/calls"
+    before = calls.read_bytes()
+    hook.unlink()
+    assert run("fixed", "T01", "--push").returncode == 0
+    assert git("ls-remote", "origin", f"refs/heads/{branch}").split()[0] == head
+    assert git("rev-parse", "HEAD") == head
+    assert git("--git-dir", str(remote), "show", f"{branch}:reports/lite-T01.md")
+    assert calls.read_bytes() == before

@@ -245,9 +245,10 @@ def test_push_only_on_clean_explicit_batch(project, monkeypatch):
     push.assert_not_called()
     monkeypatch.setattr(sys, "argv", ["lite.py", "T02", "--push"])
     assert lite.main() == 0
-    push.assert_called_once()
+    push.assert_called_once_with(["T02"])
     assert lite.main() == 0
-    push.assert_called_once()
+    assert push.call_count == 2  # 已完成時也要核對是否已同步
+    push.assert_called_with(["T02"], full=False)
 
 
 def test_old_tests_cannot_be_rewritten(project, monkeypatch):

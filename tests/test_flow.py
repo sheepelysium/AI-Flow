@@ -142,15 +142,20 @@ def test_success_audit_is_written_after_operation(workspace, monkeypatch, push_e
     monkeypatch.setattr(autopilot, "git", Mock(return_value="local-test"))
     operations = Mock()
     operations.stage.return_value = 0
-    operations.push.return_value = subprocess.CompletedProcess([], push_exit)
+    operations.push.return_value = (not push_exit, "完成" if not push_exit else "失敗")
     monkeypatch.setattr(autopilot, "run", operations.stage)
     monkeypatch.setattr(autopilot, "record", operations.audit)
-    monkeypatch.setattr(autopilot.subprocess, "run", operations.push)
+    monkeypatch.setattr(autopilot, "RECORD", root / "audit.md")
+    monkeypatch.setattr(autopilot, "commit_reports", operations.commit)
+    monkeypatch.setattr(autopilot, "push_with_catch_up", operations.push)
     assert autopilot.execute(["T01"], {"T01": []}, cfg, True, "M4") == push_exit
     assert [call[0] for call in operations.mock_calls] == (
-        ["stage", "stage", "audit", "stage", "push"] + (["audit"] if push_exit == 0 else ["push"]))  # 被拒時去抓上游
+        ["stage", "stage", "audit", "stage", "commit", "push"] + (["commit", "push"] if push_exit == 0 else []))
     assert operations.mock_calls[1].args[0] == "lock_acceptance.py"
-    assert operations.push.call_args_list[0] == ((["git", "push", "--no-follow-tags"],), {"cwd": root})
+    assert (root / "audit.md").exists() == (push_exit == 0)
+    assert operations.commit.call_args_list[0].args[1] == "reports"
+    if not push_exit:
+        assert operations.commit.call_args_list[1].args[1] == "receipt"
 
 
 def test_generated_checks_actual_criterion_names_and_parametrized_passes(workspace, monkeypatch):
