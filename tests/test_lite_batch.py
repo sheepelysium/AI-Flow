@@ -265,3 +265,25 @@ def test_old_tests_cannot_be_rewritten(project, monkeypatch):
     assert lite.main() == 1
     assert not autopilot.has_feat_commit("T01")
     assert "assert 1" in original.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_shared_repair_budget(project, monkeypatch, persistent):
+    monkeypatch.setattr(sys, "argv", ["lite.py", "T01"])
+    worker = Mock(wraps=lite.run_goal)
+    monkeypatch.setattr(lite, "run_goal", worker)
+    error = "tests/ 沒有全部通過（exit 1）\nFAILED tests/test_1.py::test_value - assert 0 == 1"
+    checks = Mock(side_effect=[[error], [], []])
+    monkeypatch.setattr(lite, "post_checks", checks)
+    bad = dict(ticket="T01", verdict="fail", summary="bug", issues=["可修復：mod1.py 回傳錯誤"])
+    good = dict(ticket="T01", verdict="pass", summary="ok", issues=[])
+    reviewer = Mock(side_effect=[bad, bad if persistent else good])
+    monkeypatch.setattr(lite, "ask_agent", reviewer)
+    assert lite.main() == int(persistent)
+    assert project[0] == ["T01"]
+    assert worker.call_count == checks.call_count == 3
+    assert reviewer.call_count == 2
+    assert worker.call_args_list[1].args[-1] == error
+    assert worker.call_args_list[2].args[-1] == bad["issues"][0]
+    assert autopilot.has_feat_commit("T01") == (not persistent)
+    assert bool(_flow.git("branch", "--list", "wip/T01")) == persistent
