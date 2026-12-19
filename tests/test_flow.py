@@ -494,6 +494,18 @@ FAILING_TESTS = ("from feature import result\n\ndef test_c1_a():\n    assert res
                  "\ndef test_c2_b():\n    assert result(2) == 'b'\n")
 
 
+def patch_reply(prompt):
+    import json
+    import re
+    base = re.search(r"^base=(\w+)", prompt, re.M)[1]
+    issue_id = json.loads(re.search(r"^ids=(.*)", prompt, re.M)[1])[0]
+    extra = f"def test_c3_extra_{base[:8]}():\n    assert result(3) == 'c'\n"
+    if "補上目標要求的檢查" not in prompt:
+        extra = extra.replace("c3_", "c1_")
+    return dict(ticket="T16", path="acceptance/test_t16.py", base=base,
+                edits=[dict(id=issue_id, reason="補上斷言", anchor="", insert=extra)])
+
+
 def rewrite_fixture(root, cfg, monkeypatch, spec_results, argv):
     """write_acceptance.main() 真的跑機械檢查；verifier、git 與規格檢查用替身。
 
@@ -509,7 +521,11 @@ def rewrite_fixture(root, cfg, monkeypatch, spec_results, argv):
         prepare_pytest_files(target)
         (target / "feature.py").write_text(STUB, encoding="utf-8")
 
-    verifier = Mock(return_value={"ticket": "T16", "test_code": FAILING_TESTS, "shells": []})
+    def answer(role, prompt, schema):
+        if schema.endswith("acceptance_patch.schema.json"):
+            return patch_reply(prompt)
+        return {"ticket": "T16", "test_code": FAILING_TESTS, "shells": []}
+    verifier = Mock(side_effect=answer)
     commits = []
 
     def fake_git(*args, **_):
@@ -582,6 +598,8 @@ def criteria_fixer(fix):
     def answer(role, prompt, schema, **_):
         if schema.endswith("spec_fix.schema.json"):
             return {"ticket": "T16", **fix}
+        if schema.endswith("acceptance_patch.schema.json"):
+            return patch_reply(prompt)
         extra = "\ndef test_c3_c():\n    assert result(3) == 'c'\n" if "\n3. " in prompt else ""
         return {"ticket": "T16", "test_code": FAILING_TESTS + extra, "shells": []}
     return answer
@@ -613,7 +631,7 @@ def test_criteria_side_blocker_fixes_only_the_criteria_then_rewrites_tests(works
     assert "goal_vs_criterion 的說明" in fix_prompt and "背景與目標是使用者確認過的" in fix_prompt
     third = verifier.call_args_list[2].args[1]
     assert "補上目標要求的檢查" in third and "規格檢查退回的問題" not in third    # 依新標準整份重寫
-    assert commits == ["test: T16 驗收測試與空殼", "test: T16 依規格檢查修正驗收標準，重寫驗收測試"]
+    assert commits == ["test: T16 驗收測試與空殼", "test: T16 依規格檢查修正驗收標準，補強驗收測試"]
     blind.assert_called_once()                                             # 背景與目標沒變，盲寫不重跑
 
 
@@ -681,7 +699,7 @@ def test_rewrites_stop_at_limit_and_hand_over_to_user(workspace, monkeypatch):
 def test_fix_resumes_from_saved_spec_check_without_new_blind(workspace, monkeypatch):
     root, cfg = workspace
     verifier, commits, blind = rewrite_fixture(root, cfg, monkeypatch, [(0, [])], ["--fix"])
-    (root / "acceptance" / "test_t16.py").write_text("# 上一版\n", encoding="utf-8")
+    (root / "acceptance" / "test_t16.py").write_text(FAILING_TESTS, encoding="utf-8")
     saved = root / "verdicts" / "T16.spec.json"
     saved.write_text(write_acceptance.json.dumps(spec_record([issue("goal_vs_criterion")])), encoding="utf-8")
     with pytest.raises(SystemExit, match="要由使用者決定"):
@@ -709,11 +727,11 @@ def test_autopilot_picks_resume_action_for_existing_unlocked_test(workspace, mon
     assert autopilot.pending_test_action("T16", test_path, cfg) == "--fix"
     saved.write_text(autopilot.json.dumps(spec_record([issue("goal_vs_criterion")])), encoding="utf-8")
     assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
-    # 檢查之後有人改過：流程產生的測試而且 ticket 變了才重寫，否則只重新檢查
+    # 檢查之後有人改過：即使票券改變也不得自動覆蓋既有測試
     saved.write_text(autopilot.json.dumps(spec_record([], fingerprint="舊的")), encoding="utf-8")
     assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
     log.side_effect = lambda *args, **_: "abc123 test: T16 驗收測試與空殼" if args[0] == "log" else "tickets/T16.md"
-    assert autopilot.pending_test_action("T16", test_path, cfg) == "--force"
+    assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
     log.side_effect = lambda *args, **_: "abc123 test: T16 驗收測試與空殼" if args[0] == "log" else ""
     assert autopilot.pending_test_action("T16", test_path, cfg) == "check"
 

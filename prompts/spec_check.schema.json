@@ -79,7 +79,10 @@
             "type": "string",
             "enum": [
               "blocker",
-              "question"
+              "core_question",
+              "question",
+              "warning",
+              "suggestion"
             ]
           },
           "where": {
@@ -92,6 +95,9 @@
             "type": "string"
           },
           "evidence": {
+            "type": "string"
+          },
+          "id": {
             "type": "string"
           }
         }

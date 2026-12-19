@@ -41,8 +41,8 @@ def main():
         print(f"  {verdict['summary']}")
         sys.exit(3)
 
-    not_verified = [c["criterion"] for c in verdict["criteria"] if c["status"] == "not_verified"]
-    passed = verdict["verdict"] == "pass" and not not_verified
+    not_verified = [c["criterion"] for c in verdict["criteria"] if c["status"] != "pass"]
+    passed = verdict["verdict"] == "pass" and bool(verdict["criteria"]) and not not_verified
     print(f"{ticket}: {'pass' if passed else 'fail'}  （verifier 判定 {verdict['verdict']}）")
     print(f"  {verdict['summary']}")
     for criterion in not_verified:

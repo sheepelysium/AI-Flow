@@ -3,15 +3,18 @@
 """
 
 import argparse
+import os
+from datetime import timezone
 from datetime import datetime
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 
+import acceptance_policy as policy
+import flow_history as history
 import autopilot
 import _project
 from _flow import (ROOT, add_worker_option, ask_agent, flow_worktree_changes, git, load_config,
@@ -41,14 +44,14 @@ def check_spec(ticket, ticket_file, cfg):
                        "<reference_docs>": "、".join(f"`{d}`" for d in docs) or "（沒有）",
                        "<locked>": cfg["verify"]["locked_paths"][0]}.items():
         prompt = prompt.replace(key, value)
+    prompt += policy.checklist(ticket_file.read_text(encoding="utf-8"))
     result = ask_agent("checker", prompt, "prompts/lite_check.schema.json")
-    issues = result.get("issues")
-    if (not isinstance(result.get("summary"), str) or result.get("ticket") != ticket or not isinstance(issues, list)
-            or any(not isinstance(i, dict) or i.get("severity") not in ("blocker", "question")
-                   or not all(isinstance(i.get(k), str) for k in ("type", "detail", "suggestion", "where"))
-                   for i in issues)
-            or result.get("verdict") != ("fail" if any(i["severity"] == "blocker" for i in issues) else "pass")):
+    try:
+        policy.validate(result, ticket, lite=True)
+    except (TypeError, ValueError):
         raise SystemExit(70)
+    result["verdict"] = "fail" if any(i["severity"] in ("blocker","core_question")
+                                        for i in result["issues"]) else "pass"
     return result
 
 
@@ -74,6 +77,7 @@ def run_goal(ticket, ticket_file, questions, max_turns, cfg, log, repair=""):
     goal += _project.instructions(cfg)
     worker = cfg.get("roles", {}).get("implementer", "claude")
     agent = cfg["agents"][worker]
+    goal += policy.checklist(ticket_file.read_text(encoding="utf-8") if ticket_file.exists() else "")
     if worker == "codex":
         goal = goal.removeprefix("/goal ")
     cmd = build_command(agent["cmd"], goal, None)
@@ -87,15 +91,19 @@ def run_goal(ticket, ticket_file, questions, max_turns, cfg, log, repair=""):
         cmd += agent.get("implement_args", [])
     payload = goal if agent.get("prompt_via") == "stdin" else ""
     log.parent.mkdir(parents=True, exist_ok=True)
-    code, out, err = invoke(cmd, ROOT, payload, seconds(cfg, "timeout_seconds", 900))
+    start = datetime.now(timezone.utc)
+    code, out = "interrupted", ""
+    try:
+        code, out, err = invoke(cmd, ROOT, payload, seconds(cfg, "timeout_seconds", 900))
+    finally:
+        history.log_call(ROOT, agent, "lite", start, code, out)
+        log.write_text(json.dumps(dict(exit=code, usage=history.usage(out)))+"\n", encoding="utf-8")
     if worker == "codex":
-        log.write_text(json.dumps({"exit": code, "reply": out, "stderr": err}, ensure_ascii=False)
-                       + "\n", encoding="utf-8")
+        if "--json" in cmd and not code:
+            out = history.codex_message(out)
         if code or not out.strip():
             raise SystemExit(classify(code, err + "\n" + out))
         return {"subtype": "success"}, out.strip()
-    diagnostic = json.dumps({"exit": code, "stderr": err}, ensure_ascii=False)
-    log.write_text(out + ("\n" + diagnostic + "\n" if err else ""), encoding="utf-8")
     result, reply = parse_claude(out)
     if not code and result.get("subtype") == "error_max_turns":
         return result, reply
@@ -167,7 +175,7 @@ def post_checks(ticket, cfg):
     """回傳沒通過的項目。不呼叫模型。"""
     problems = []
     locked = cfg["verify"]["locked_paths"]
-    touched = [p for p in flow_worktree_changes() if any(p.startswith(f"{l}/") for l in locked)]
+    touched = [p for p in flow_worktree_changes() if any(p.startswith(f"{folder}/") for folder in locked)]
     if touched:
         problems.append(f"動到鎖定路徑：{', '.join(touched)}")
         return problems
@@ -190,6 +198,7 @@ def post_checks(ticket, cfg):
 def write_report(ticket, lines):
     out = ROOT / "reports" / f"lite-{ticket}.md"
     out.parent.mkdir(exist_ok=True)
+    lines = [*lines, "", history.totals(ROOT, ticket)]
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
 
@@ -208,6 +217,8 @@ def run_one(ticket, cfg, max_turns):
         write_report(ticket, report + ["## 未提交", "", note])
         return status, note, issues or []
 
+    os.environ.update(AI_FLOW_TICKET=ticket, AI_FLOW_ROUND="0",
+                      AI_FLOW_VERSION=history.version(ticket_file.read_text(encoding="utf-8"), cfg["spec"]["criteria_heading"]))
     head = git("rev-parse", "HEAD", cwd=ROOT)
     with heartbeat(f"{ticket} 規格檢查", interval):
         spec = check_spec(ticket, ticket_file, cfg)
@@ -220,11 +231,14 @@ def run_one(ticket, cfg, max_turns):
         json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
     report += [f"## 規格檢查（{cfg['roles']['checker']}）", "", spec["summary"], ""]
     report += [f"- [{i['severity']}] {i['where']} {i['detail']}\n  - {i['suggestion']}" for i in spec["issues"]]
+    if policy.needs_user(spec):
+        return fail("核心問題須裁決", "blocked", spec["issues"])
     if blockers:
         return fail(f"有 {len(blockers)} 個 blocker，沒有動工", "blocked", blockers)
 
     repair = ""
     for attempt in range(3):  # 首次實作及兩次修復，測試與審查共用額度
+        os.environ["AI_FLOW_ROUND"] = str(attempt)
         suffix = f".repair{attempt}" if attempt else ""
         if repair:
             report += [f"## 修復 {attempt}/2", "", repair, ""]

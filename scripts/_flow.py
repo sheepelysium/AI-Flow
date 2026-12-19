@@ -296,6 +296,9 @@ def rewrite_feedback(spec):
     spec 是 verdicts/<ticket>.spec.json 的內容。只要有任何一個 blocker 牽涉 ticket
     （目標與標準矛盾、標準互相矛盾、與既有文件衝突、與盲寫例子不同），就必須由使用者決定，不能自動重寫。
     """
+    from acceptance_policy import needs_user
+    if needs_user(spec):
+        return ""
     blockers = [i for i in spec["issues"] if i["severity"] == "blocker"]
     untested = [e["criterion"] for e in spec["examples"] if not e["test"].strip()]
     if spec["verdict"] == "pass" or not spec["examples"] or not (blockers or untested):
@@ -313,6 +316,9 @@ def criteria_fix_issues(spec):
     只要有一個 blocker 牽涉背景與目標以外的東西（與既有文件或其他 ticket 衝突，例如已鎖定的測試），
     或規格檢查沒有任何驗收標準這一側的 blocker，就不自動修。
     """
+    from acceptance_policy import needs_user
+    if needs_user(spec):
+        return ""
     blockers = [i for i in spec["issues"] if i["severity"] == "blocker"]
     if spec["verdict"] == "pass" or not any(i["type"] in CRITERIA_SIDE_ISSUES for i in blockers):
         return ""

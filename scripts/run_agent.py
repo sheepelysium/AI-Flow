@@ -11,6 +11,8 @@
 """
 
 import argparse
+from datetime import datetime, timezone
+from flow_history import codex_message, log_call
 import os
 import shutil
 import sys
@@ -80,15 +82,25 @@ def main():
     timeout = seconds(cfg, "timeout_seconds", 900)
     if args.probe_timeout:
         timeout = min(timeout, args.probe_timeout)
+    started = datetime.now(timezone.utc)
+    code, out = "interrupted", ""
     try:
         code, out, err = invoke([executable, *cmd[1:]], args.cwd, prompt if via_stdin else "", timeout)
     except OSError as exc:
+        code = 70
         print(f"CLI 無法啟動：{exc}", file=sys.stderr)
         sys.exit(70)
+    finally:
+        stage = "probe" if args.probe_timeout else (Path(args.schema).name.split(".")[0] if args.schema else args.role)
+        log_call(ROOT,agent,stage,started,code,out)
     if code:
         status = classify(code, out + "\n" + err)
         print(f"{roles[args.role]}：{ERRORS[status]}（CLI exit {code}）", file=sys.stderr)
         sys.exit(status)
+    if agent["family"] == "openai" and "--json" in cmd:
+        out = codex_message(out)
+        if not out.strip():
+            sys.exit(70)
     sys.stdout.write(out)
 
 

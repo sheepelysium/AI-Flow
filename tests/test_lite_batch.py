@@ -157,10 +157,10 @@ def test_codex_command(tmp_path, monkeypatch, code, reply, ok):
     cfg = _flow.load_config()
     cfg["roles"]["implementer"] = "codex"
     def run(cmd, cwd, payload, timeout):
-        assert cmd == ["codex", "exec", "-", "--sandbox", "workspace-write"]
+        assert cmd == ["codex", "exec", "--json", "-", "--sandbox", "workspace-write"]
         assert not payload.startswith("/goal")
         assert "T01" in payload
-        return code, reply, "log"
+        return code, json.dumps(dict(type="item.completed",item=dict(type="agent_message",text=reply))), "log"
     monkeypatch.setattr(lite, "find_executable", lambda x: x)
     monkeypatch.setattr(lite, "invoke", run)
     args = ("T01", lite.ROOT / "tickets/T01.md", [], 10, cfg, tmp_path / "log")

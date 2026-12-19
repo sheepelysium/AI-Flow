@@ -1,23 +1,67 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["ticket", "verdict", "summary", "issues"],
+  "required": [
+    "ticket",
+    "verdict",
+    "summary",
+    "issues"
+  ],
   "properties": {
-    "ticket": {"type": "string"},
-    "verdict": {"type": "string", "enum": ["pass", "fail"]},
-    "summary": {"type": "string"},
+    "ticket": {
+      "type": "string"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
     "issues": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["type", "severity", "where", "detail", "suggestion"],
+        "required": [
+          "type",
+          "severity",
+          "where",
+          "detail",
+          "suggestion"
+        ],
         "properties": {
-          "type": {"type": "string", "enum": ["goal_vs_criterion", "criterion_vs_criterion", "doc_conflict", "ambiguous"]},
-          "severity": {"type": "string", "enum": ["blocker", "question"]},
-          "where": {"type": "string"},
-          "detail": {"type": "string"},
-          "suggestion": {"type": "string"}
+          "type": {
+            "type": "string",
+            "enum": [
+              "goal_vs_criterion",
+              "criterion_vs_criterion",
+              "doc_conflict",
+              "ambiguous"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "blocker",
+              "core_question",
+              "question",
+              "warning",
+              "suggestion"
+            ]
+          },
+          "where": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
         }
       }
     }

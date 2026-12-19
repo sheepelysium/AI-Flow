@@ -21,7 +21,10 @@ import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
 
-from _flow import ROOT, ask_agent, load_config, spec_fingerprint, ticket_path
+import os
+import acceptance_policy as policy
+import flow_history as history
+from _flow import git, ROOT, ask_agent, load_config, spec_fingerprint, ticket_path
 
 ISSUE_TYPES = {
     "goal_vs_criterion": "驗收標準與目標矛盾",
@@ -68,7 +71,14 @@ def cell(text):
 
 def render_markdown(record):
     lines = [f"# {record['ticket']} 規格檢查：{record['verdict']}", "", record["summary"], ""]
-    for severity, title in (("blocker", "必須先處理"), ("question", "需要你回答")):
+    if "progress" in record:
+        progress = record["progress"]
+        lines += [f"風險 {record['risk']['level']}（{record['risk']['source']}）　{record['usage']}",
+                  f"首版 {progress['first_lines']} 行，本輪 {progress['lines']} 行，倍率 {progress['ratio']}，累計修正 {progress['repairs']} 次",
+                  " / ".join(f"{label} {len(progress[key])}" for key, label in
+                             zip(("new","repeated","resolved","reopened","ids"),("新增","持續","解決","重開","剩餘"))),
+                  *["Warning " + w for w in progress["warnings"]], ""]
+    for severity, title in (("blocker", "必須先處理"), ("core_question", "需裁決"), ("question", "需要你回答"), ("warning", "提醒"), ("suggestion", "建議")):
         issues = [i for i in record["issues"] if i["severity"] == severity]
         if issues:
             lines += [f"## {title}", ""]
@@ -128,6 +138,12 @@ def main():
     fingerprint = spec_fingerprint(ticket, tests, cfg)
     prompts = ROOT / "prompts"
 
+    rev = history.version(ticket_file.read_text(encoding="utf-8"), heading)
+    os.environ.update(AI_FLOW_TICKET=ticket, AI_FLOW_VERSION=rev)
+    risk = policy.risk(goal)
+    prior = history.previous(ROOT, ticket, rev)
+    if not os.getenv("AI_FLOW_ROUND"):
+        os.environ["AI_FLOW_ROUND"] = str(prior["repairs"] if prior else 0)
     # 1. 盲寫：在空資料夾執行，只給背景與目標（已有結果就直接用）
     if blind_file:
         blind = json.loads(Path(blind_file).read_text(encoding="utf-8"))
@@ -146,27 +162,25 @@ def main():
         "<blind>": json.dumps(blind, ensure_ascii=False, indent=2),
     }.items():
         prompt = prompt.replace(key, value)
+    prompt += policy.checklist(goal)
+    if prior and prior["verdict"] == "fail":
+        focus = [i for i in prior["issues"] if i["severity"] in ("blocker", "core_question")]
+        prompt += "\n複審只核對原阻塞、修正差異及回歸。僅有具體證據的重大新缺陷可新增阻塞。保留必要例子表。"
+        prompt += "\n原阻塞 " + json.dumps(focus, ensure_ascii=False)
+        prompt += "\n前版 " + prior["revision"] + "，以 git diff 對照上述票券與測試，必要時讀完整上下文。"
     result = ask_agent("verifier", prompt, "prompts/spec_check.schema.json")
-    if (result.get("ticket") != ticket or result.get("verdict") not in ("pass", "fail")
-            or not isinstance(result.get("examples"), list) or not isinstance(result.get("issues"), list)):
-        raise SystemExit(f"檢查結果格式不符：\n{json.dumps(result, ensure_ascii=False)[:1000]}")
-
-    # 3. 判定：不只看 verifier 自己寫的 verdict
-    downgraded = downgrade_unsupported(result["issues"], goal)
-    reasons = []
-    blockers = [i for i in result["issues"] if i["severity"] == "blocker"]
-    if blockers:
-        reasons.append(f"{len(blockers)} 個必須先處理的規格問題")
-    if result["verdict"] != "pass" and not blockers and not downgraded:
-        reasons.append("verifier 判定 fail")
-    if not result["examples"]:
-        reasons.append("沒有產出例子表")
-    untested = [e["criterion"] for e in result["examples"] if not e["test"].strip()]
-    if untested:
-        reasons.append(f"{len(untested)} 筆例子沒有對應的測試")
     if spec_fingerprint(ticket, tests, cfg) != fingerprint:
         raise SystemExit("檢查過程中 ticket 或測試被改動，這次沒有有效的規格檢查結果")
-
+    try:
+        policy.validate(result, ticket)
+    except (TypeError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(70)
+    downgraded = downgrade_unsupported(result["issues"], goal)
+    blockers = [i for i in result["issues"] if i["severity"] == "blocker"]
+    for item in blockers:
+        item["id"] = policy.issue_ids({"issues": [item]})[0]
+    reasons = policy.reasons(result)
     record = {
         "ticket": ticket,
         "verdict": "fail" if reasons else "pass",
@@ -181,6 +195,11 @@ def main():
         "examples": result["examples"],
         "blind": blind,
     }
+    record.update(risk=risk, model_verdict=result["verdict"], usage=history.totals(ROOT, ticket, rev))
+    paths = {ROOT / t.split("::")[0] for t in tests}
+    lines = sum(len(f.read_bytes().splitlines()) for path in paths
+                for f in (path.rglob("test_*.py") if path.is_dir() else [path]))
+    history.remember(ROOT, record, rev, lines, git("rev-parse", "HEAD", cwd=ROOT, check=False))
     verdict_dir = ROOT / "verdicts"
     verdict_dir.mkdir(exist_ok=True)
     (verdict_dir / f"{ticket}.spec.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")

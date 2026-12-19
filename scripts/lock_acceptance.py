@@ -38,7 +38,12 @@ def spec_check_status(ticket, tests, cfg):
     if not spec_file.is_file():
         return False, f"還沒做規格檢查，請先執行 spec_check.py {ticket}"
     spec = json.loads(spec_file.read_text(encoding="utf-8"))
-    if spec["verdict"] != "pass":
+    from acceptance_policy import validate, reasons
+    try:
+        validate(spec, ticket)
+    except (ValueError, TypeError):
+        return False, "規格紀錄不完整，請重新審查"
+    if spec["verdict"] != "pass" or reasons(spec):
         return False, f"規格檢查未通過，請看 verdicts/{ticket}.spec.md"
     if spec["tests"] != tests:
         return False, f"規格檢查的測試路徑是 {spec['tests']}，跟這次要鎖定的 {tests} 不同"

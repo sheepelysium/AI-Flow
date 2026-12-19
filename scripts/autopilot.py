@@ -23,6 +23,8 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
+import acceptance_policy
+import flow_history
 import _delivery
 import _project
 from _flow import VERIFY_OUTPUT, add_worker_option, map_checks, project_test_error, ticket_worker
@@ -152,7 +154,7 @@ def run(script, *args):
     with VERIFY_OUTPUT:
         print(f"\n$ python scripts/{script} {' '.join(args)}", flush=True)
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "scripts" / script), *args], cwd=ROOT,
-                            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8", "AI_FLOW_TICKET": args[0] if args else ""},
                             start_new_session=os.name != "nt",
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
     ticket = STATE["current"]
@@ -215,6 +217,10 @@ def preflight(tickets, cfg):
         if not path.is_file():
             raise SystemExit(f"找不到 {path}：開場要先把 ticket 寫好")
         header = path.read_text(encoding="utf-8").split("\n## ", 1)[0]
+        try:
+            acceptance_policy.risk(header)
+        except ValueError as exc:
+            raise SystemExit(f"{ticket} {exc}")
         declarations = re.findall(r"^依賴[：:]([^\n]*)$", header, re.MULTILINE)
         if len(declarations) > 1:
             raise SystemExit(f"{ticket} 的依賴欄只能寫一行")
@@ -239,7 +245,7 @@ def pending_test_action(ticket, test_path, cfg):
 
     lock     規格檢查已通過，之後 ticket 與測試都沒改：直接鎖定，不重問 verifier。
     --fix    上次規格檢查只擋在測試本身，之後都沒改：請 verifier 依問題清單修正。
-    --force  測試是流程產生的，之後 ticket 被改過（通常是使用者回答了規格問題）：依新 ticket 重寫。
+    票面改變時重新審查，保留既有測試。
     check    其他情況（例如手寫的測試）：只做規格檢查，不動測試。
     """
     spec_file = ROOT / "verdicts" / f"{ticket}.spec.json"
@@ -249,12 +255,6 @@ def pending_test_action(ticket, test_path, cfg):
             if spec["verdict"] == "pass":
                 return "lock"
             return "--fix" if rewrite_feedback(spec) else "check"
-    last = git("log", "-1", "--format=%H %s", "--", test_path, cwd=ROOT, check=False)
-    commit, _, subject = last.partition(" ")
-    if subject.startswith(f"test: {ticket} "):
-        ticket_file = ticket_path(ticket, cfg).relative_to(ROOT).as_posix()
-        if git("diff", "--name-only", commit, "HEAD", "--", ticket_file, cwd=ROOT, check=False):
-            return "--force"
     return "check"
 
 
@@ -538,6 +538,9 @@ def write_reports(milestone, cfg, elapsed):
             pending.append((ticket, "驗收標準已自動修正", f"{ticket} 的規格自動修正", ""))
             note += " · 驗收標準已由流程自動修正，待你過目"
         tests = info.get("tests") or "未執行"
+        if (ROOT / ".cache/ai-flow/history.sqlite3").exists():
+            version = flow_history.version(ticket_text, cfg.get("spec", {}).get("criteria_heading", "## 驗收標準"))
+            note += " · " + flow_history.totals(ROOT, ticket, version)
         summary_lines.append(f"| {link} | {LABELS[status]} | {tests} | {info['secs']:.1f} | {note} |")
         checked = "x" if ticket in selected else " "
         hint = "" if status in PASS else f"（{LABELS[status]}）"

@@ -32,7 +32,7 @@ implement_args = ["--permission-mode", "acceptEdits"]  # run_ticket.py 當 imple
 
 [agents.codex]
 family     = "openai"
-cmd        = ["codex", "exec", "-"]
+cmd        = ["codex", "exec", "--json", "-"]
 implement_args = ["--sandbox", "workspace-write"]
 prompt_via = "stdin"
 

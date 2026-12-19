@@ -1,7 +1,7 @@
 """步驟 2＋3：請 verifier 依 ticket 寫驗收測試與空殼，檢查後 commit，接著跑規格檢查。
 
 用法：python scripts/write_acceptance.py T03 [--force | --fix]
-  --force  測試檔已存在時依 ticket 整份重寫（預設拒絕，避免蓋掉已寫好的測試）
+  --force  僅可初始化空白或只有註解的檔案，不得重寫已有測試
   --fix    上次規格檢查只擋在測試本身（ticket 與測試之後都沒改過）時，請 verifier 依那份問題清單修正
 
 做的事：
@@ -16,7 +16,7 @@
   6. blocker 是驗收標準和背景與目標對不上（目標與標準矛盾、標準互相矛盾、與盲寫例子不同）時，
      請 verifier 判斷能不能只改驗收標準解決。只有一種合理改法才修：腳本只替換驗收標準段落
      （背景與目標一個字都不動、不刪任何一條標準），在 ticket 最後的「規格修正紀錄」記下改了什麼，
-     再依新標準整份重寫測試並重跑規格檢查。每次執行最多修 1 次。
+     再依新標準追加案例並複審。同版最多修訂標準一次，與測試修正共用兩次上限。
      與既有文件或其他 ticket 衝突、verifier 判定要問人、或修了還沒過，才交給使用者。
 
 結果：exit 0 → 等使用者看例子表後執行 lock_acceptance.py。
@@ -25,6 +25,10 @@
 """
 
 import ast
+import os
+import acceptance_policy as policy
+import acceptance_patch
+import flow_history as history
 import json
 import subprocess
 import sys
@@ -140,20 +144,46 @@ def build_prompt(ticket, ticket_file, ticket_text, test_path, cfg, issues):
     for key, value in {"<ticket>": ticket, "<test_path>": f"`{test_path}`",
                        "<pythonpath>": "、".join(f"`{p}`" for p in cfg["verify"]["pythonpath"])}.items():
         prompt = prompt.replace(key, value)
-    prompt += (f"\n\n## 既有的 src/ 檔案\n\n" + ("\n".join(f"- `{f}`" for f in src_files) or "（沒有）")
+    prompt += ("\n\n## 既有的 src/ 檔案\n\n" + ("\n".join(f"- `{f}`" for f in src_files) or "（沒有）")
                + f"\n\n## Ticket：`{ticket_file.relative_to(ROOT).as_posix()}`\n\n{ticket_text}")
+    prompt += policy.checklist(ticket_text)
     if issues:
-        prompt += (f"\n\n## 規格檢查退回的問題（這次只修這些）\n\n"
-                   f"`{test_path}` 已經有上一版測試，ticket 沒有變。先讀那個檔案，只修正下列問題，"
-                   "其他測試函式原樣保留，然後回傳修正後的完整測試檔。"
-                   "修正方式是讓測試抓得到問題描述的錯誤實作，不得刪除或放寬既有的斷言。\n\n" + issues + "\n")
+        prompt += "\n\n## 規格檢查退回的問題（這次只修這些）\n" + issues
     return prompt
+
+
+def repair(ticket, prompt, path, cfg, criteria, spec):
+    target = ROOT / path
+    if target.is_symlink() or not target.resolve().is_relative_to(ROOT.resolve()):
+        raise ValueError("拒絕連結或越界路徑")
+    old = target.read_text(encoding="utf-8")
+    ids = policy.issue_ids(spec)
+    if not ids:
+        raise ValueError("缺少修正依據")
+    prompt = prompt[prompt.index("## Ticket"):]
+    prompt += (
+        "\n只回傳 JSON 插入式 Patch，不要輸出完整測試檔或空殼。先唯讀查看指定測試，其他測試函式原樣保留。"
+        "\n每項指定阻塞 id 和 reason。anchor 為空表示在檔尾追加新的 test_cN_ 函式，"
+        "否則在唯一的原文 anchor 前插入參數化的額外常值。禁止改動舊案例、門檻、skip、xfail 或共用邏輯。"
+        f"\npath={path}\nbase={policy.digest(old)}\nids={json.dumps(ids)}\n"
+        + json.dumps([i for i in spec["issues"] if i["severity"] == "blocker"], ensure_ascii=False))
+    reply = ask_agent("verifier", prompt, "prompts/acceptance_patch.schema.json")
+    code = acceptance_patch.apply(reply, ticket, path, old, ids)
+    result = dict(test_code=code, shells=[], notes=[])
+    error, count = try_generated(result, path, cfg, criteria)
+    if error:
+        raise ValueError("Patch 未通過紅燈驗證")
+    if target.read_text(encoding="utf-8") != old or git("tag", "-l", tag_name(ticket), cwd=ROOT):
+        raise ValueError("Patch 基底變動或已鎖定")
+    return result, count
 
 
 def generate(ticket, prompt, test_path, cfg, criteria):
     """請 verifier 產生測試並在暫存目錄做機械檢查。回傳 (verifier 的回覆, 測試數)；都不合格回傳 (None, 0)。"""
     feedback = ""
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        os.environ["AI_FLOW_ROUND"] = "0"
+        os.environ["AI_FLOW_ATTEMPT"] = str(attempt)
         print(f"[{attempt}/{MAX_ATTEMPTS}] 請 verifier（{cfg['roles']['verifier']}）撰寫 {ticket} 驗收測試…")
         result = ask_agent("verifier", prompt + feedback, "prompts/write_acceptance.schema.json")
         if (result.get("ticket") != ticket or not isinstance(result.get("shells"), list)
@@ -195,7 +225,7 @@ def fix_criteria(ticket, ticket_file, spec, cfg):
                        "<ticket_path>": ticket_file.relative_to(ROOT).as_posix(), "<ticket_text>": text}.items():
         prompt = prompt.replace(key, value)
     print(f"規格檢查的 blocker 在驗收標準這一側，請 verifier（{cfg['roles']['verifier']}）判斷能不能只改驗收標準")
-    result = ask_agent("verifier", prompt, "prompts/spec_fix.schema.json")
+    result = ask_agent("verifier", prompt + policy.checklist(text), "prompts/spec_fix.schema.json")
     if result.get("ticket") != ticket or result.get("decision") not in ("fix", "ask"):
         print("  verifier 回傳格式不符，交給使用者")
         return False
@@ -215,10 +245,9 @@ def fix_criteria(ticket, ticket_file, spec, cfg):
     for c in result["changes"]:
         before = c["before"].strip() or "（新增）"
         lines.append(f"  - 標準 {c['criterion']}：{before} → {c['after'].strip()}。依據：{c['why'].strip()}")
-    ticket_file.write_text(apply_criteria_fix(text, heading, result["criteria"], "\n".join(lines)),
-                           encoding="utf-8", newline="\n")
+    new_text = apply_criteria_fix(text, heading, result["criteria"], "\n".join(lines))
     print("  已修正驗收標準：\n" + "\n".join(lines))
-    return True
+    return new_text
 
 
 def run_spec_check(ticket, test_path, blind):
@@ -252,15 +281,24 @@ def main():
     locked = cfg["verify"]["locked_paths"][0]
     test_path = f"{locked}/test_{ticket.lower()}.py"
     if (ROOT / test_path).exists() and not flags:
-        raise SystemExit(f"{test_path} 已存在；整份重寫請加 --force，依上次規格檢查修正請加 --fix")
+        raise SystemExit(f"{test_path} 已存在；依上次規格檢查修正請加 --fix")
     if git("tag", "-l", tag_name(ticket), cwd=ROOT):
         raise SystemExit(f"{ticket} 已鎖定，禁止重寫驗收測試")
 
+    rev = history.version(ticket_text, heading)
+    os.environ.update(AI_FLOW_TICKET=ticket, AI_FLOW_VERSION=rev, AI_FLOW_ROUND="0")
+    if not re.fullmatch(r"T[0-9]+", ticket):
+        raise SystemExit("票號格式錯誤")
+    policy.risk(ticket_text)
+    if "--force" in flags and (ROOT / test_path).exists() and ast.parse(
+            (ROOT / test_path).read_text(encoding="utf-8")).body:
+        raise SystemExit("已有測試不可整檔重產，請先對新需求執行 spec_check.py")
     # --fix：從上次規格檢查留下的問題清單接續，那一次也算一次退回
     issues, rewrites, blind = "", 0, None
     if "--fix" in flags:
         spec = load_spec(ticket)
-        if (spec is None or not (ROOT / test_path).exists()
+        if (spec is None or spec.get("ticket") != ticket or spec.get("tests") != [test_path]
+                or not (ROOT / test_path).exists()
                 or spec["fingerprint"] != spec_fingerprint(ticket, [test_path], cfg)):
             raise SystemExit(f"--fix 需要上次的規格檢查紀錄，而且之後 ticket 與 {test_path} 都沒改過")
         issues = rewrite_feedback(spec)
@@ -272,25 +310,49 @@ def main():
     from spec_check import run_blind
     goal = ticket_text.partition(heading)[0]
 
+    original_ticket = ticket_text
     criteria_fixed = False  # 這次執行已經自動修過驗收標準
     with ThreadPoolExecutor(max_workers=1) as pool:
         blind_future = pool.submit(run_blind, goal) if blind is None else None
         while True:
-            if issues:
-                print(f"規格檢查只擋在測試本身，退回 verifier 修正（第 {rewrites}/{MAX_REWRITES} 次）：\n{issues}")
-            result, total = generate(ticket, build_prompt(ticket, ticket_file, ticket_text, test_path, cfg, issues),
-                                     test_path, cfg, criteria)
+            prompt = build_prompt(ticket, ticket_file, ticket_text, test_path, cfg, issues)
+            if issues or criteria_fixed:
+                if issues:
+                    rewrites = history.reserve(ROOT, ticket, rev, "patch", MAX_REWRITES)
+                print(f"依規格檢查局部修正（第 {rewrites}/{MAX_REWRITES} 次）")
+                try:
+                    result, total = repair(ticket, prompt, test_path, cfg, criteria, spec)
+                except (ValueError, SyntaxError, OSError, TypeError, KeyError) as exc:
+                    history.finish(ROOT,ticket,rev,rewrites,"rejected: " + str(exc)[:180])
+                    print(f"Patch 未套用，原檔保留：{exc}")
+                    sys.exit(3)
+                except BaseException as exc:
+                    history.finish(ROOT,ticket,rev,rewrites,type(exc).__name__)
+                    raise
+            else:
+                result, total = generate(ticket, prompt, test_path, cfg, criteria)
             if result is None:
                 print(f"{ticket}: 產生驗收測試失敗（{MAX_ATTEMPTS} 次都不合格）")
                 sys.exit(1)
             if blind_future is not None:
                 blind, blind_future = blind_future.result(), None
 
+            if ticket_file.read_text(encoding="utf-8") != original_ticket or git("tag","-l",tag_name(ticket),cwd=ROOT):
+                raise SystemExit("規格已變或測試已鎖定")
             written = [test_path] + [s["path"] for s in result["shells"]]
             for shell in result["shells"]:
                 (ROOT / shell["path"]).parent.mkdir(parents=True, exist_ok=True)
                 (ROOT / shell["path"]).write_text(shell["code"].rstrip() + "\n", encoding="utf-8", newline="\n")
-            (ROOT / test_path).write_text(result["test_code"].rstrip() + "\n", encoding="utf-8", newline="\n")
+            target = ROOT / test_path
+            with tempfile.NamedTemporaryFile("w", dir=target.parent, encoding="utf-8",
+                                             newline="\n", delete=False) as tmp:
+                tmp.write(result["test_code"].rstrip() + "\n")
+            os.replace(tmp.name, target)
+            if criteria_fixed and ticket_text != original_ticket:
+                ticket_file.write_text(ticket_text, encoding="utf-8", newline="\n")
+                original_ticket = ticket_text
+            if rewrites:
+                history.finish(ROOT,ticket,rev,rewrites,"applied")
 
             print(f"{ticket}: {total} 個測試，實作前全部失敗")
             for note in result.get("notes", []):
@@ -301,7 +363,7 @@ def main():
             git("add", "--", *to_commit, cwd=ROOT)
             if git("diff", "--cached", "--name-only", "--", *to_commit, cwd=ROOT):
                 subject = (f"test: {ticket} 驗收測試依規格檢查修正（第 {rewrites} 次）" if issues
-                           else f"test: {ticket} 依規格檢查修正驗收標準，重寫驗收測試" if criteria_fixed
+                           else f"test: {ticket} 依規格檢查修正驗收標準，補強驗收測試" if criteria_fixed
                            else f"test: {ticket} 驗收測試與空殼")
                 git("commit", "-q", "-m", subject, "--", *to_commit, cwd=ROOT)
                 print(f"  已 commit：{', '.join(to_commit)}")
@@ -313,18 +375,21 @@ def main():
             spec = load_spec(ticket)
             issues = rewrite_feedback(spec) if spec else ""
             if not issues:
-                # 背景與目標不動；能只改驗收標準解決的，修一次後依新標準整份重寫測試
-                if criteria_fixed or not spec or not criteria_fix_issues(spec) \
-                        or not fix_criteria(ticket, ticket_file, spec, cfg):
-                    break  # 交給使用者
+                if criteria_fixed or not spec or not criteria_fix_issues(spec):
+                    break
+                rewrites = history.reserve(ROOT, ticket, rev, "criteria", MAX_REWRITES)
+                fixed = fix_criteria(ticket, ticket_file, spec, cfg)
+                if not fixed:
+                    history.finish(ROOT,ticket,rev,rewrites,"needs decision")
+                    break
                 criteria_fixed = True
-                ticket_text = ticket_file.read_text(encoding="utf-8")
+                ticket_text = fixed
                 criteria = criterion_numbers(ticket_text, heading)
                 continue
             if rewrites >= MAX_REWRITES:
                 print(f"{ticket}: verifier 修正 {MAX_REWRITES} 次後規格檢查仍未通過，交給使用者決定")
                 break
-            rewrites += 1
+            # 額度在下一次模型呼叫前以交易保留。
 
     if code == 0:
         print(f"\n下一步（使用者）：看過 verdicts/{ticket}.spec.md 後執行\n"
