@@ -132,6 +132,8 @@ def main():
     os.environ.update(AI_FLOW_TICKET=ticket, AI_FLOW_VERSION=flow_history.version(source, cfg.get("spec", {}).get("criteria_heading","## 驗收標準")))
     for round_no in range(1, MAX_ROUNDS + 1):
         os.environ["AI_FLOW_ROUND"] = str(round_no)
+        if lock.get("commit"):
+            flow_history.review_slot(ROOT, ticket, lock["commit"], os.environ["AI_FLOW_VERSION"])
         print(f"\n===== 第 {round_no}/{MAX_ROUNDS} 輪：implementer（{cfg['roles']['implementer']}）實作 {ticket} =====")
         code, reply = run_implementer(ticket, lock, cfg, feedback)
         if cfg.get("learning") or cfg.get("handoff"):

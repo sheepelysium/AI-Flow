@@ -26,6 +26,9 @@ def database(root):
             db.execute(
                 "CREATE TABLE IF NOT EXISTS calls(id TEXT PRIMARY KEY, ticket TEXT, data TEXT)"
             )
+            db.execute("""CREATE TABLE IF NOT EXISTS locked_reviews(
+                ticket TEXT, revision TEXT, attempt INTEGER, stamp TEXT, result TEXT,
+                PRIMARY KEY(ticket,revision,attempt))""")
             yield db
     finally:
         db.close()
@@ -253,3 +256,48 @@ def codex_message(events):
         ):
             text = item["text"]
     return text
+
+
+REVIEW_LIMIT = 3
+
+
+def review_slot(root, ticket, revision, version_id, *, reserve=False):
+    """同一驗收鎖最多三次，舊版已有的同版呼叫併入額度。"""
+    with database(root) as db:
+        row = db.execute(
+            "SELECT attempt,result FROM locked_reviews WHERE ticket=? AND revision=? ORDER BY attempt DESC LIMIT 1",
+            (ticket, revision),
+        ).fetchone()
+        if row:
+            count, result = row
+            if result is None:
+                print(f"{ticket} 已有審查執行中或中斷，保留現場")
+                raise SystemExit(3)
+            prior = json.loads(result)
+        else:
+            calls = (
+                json.loads(r[0])
+                for r in db.execute("SELECT data FROM calls WHERE ticket=?", (ticket,))
+            )
+            count = sum(
+                c.get("stage") == "verdict" and c.get("version") == version_id
+                for c in calls
+            )
+            prior = None
+        if count >= REVIEW_LIMIT:
+            print(f"{ticket} 同版 Review 已達上限，停止呼叫並保留紀錄")
+            raise SystemExit(3)
+        if reserve:
+            db.execute(
+                "INSERT INTO locked_reviews VALUES(?,?,?,?,NULL)",
+                (ticket, revision, count + 1, now()),
+            )
+        return count + 1, prior
+
+
+def finish_review(root, ticket, revision, attempt, result):
+    with database(root) as db:
+        db.execute(
+            "UPDATE locked_reviews SET result=? WHERE ticket=? AND revision=? AND attempt=? AND result IS NULL",
+            (json.dumps(result, ensure_ascii=False), ticket, revision, attempt),
+        )
