@@ -53,6 +53,10 @@ def validate(result, ticket, lite=False):
     props = json.loads(path.read_text(encoding="utf-8"))["properties"]
     types = props["issues"]["items"]["properties"]["type"]["enum"]
     for item in result["issues"]:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            item["id"] = item["id"].strip()
+            if not item["id"] and item.get("severity") != "blocker":
+                del item["id"]  # 模型常在選填欄位填空字串，視為沒提供
         if (
             not isinstance(item, dict)
             or not isinstance(item.get("severity"), str)

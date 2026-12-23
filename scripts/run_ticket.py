@@ -8,11 +8,14 @@
       exit 4 → 3 輪都沒通過，停下來回報（改動留在工作區，autopilot 會存到 wip/<ticket> 分支）。
       exit 1 → 前提不符或腳本出錯。
       exit 3 → 規格問題，交給使用者決定。
+      exit 5 → 單一 AI 模式的高風險票已通過機械驗收，等其他家審查。
 """
 
 import re
 import os
+import acceptance_policy as policy
 import flow_history
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -20,12 +23,15 @@ from pathlib import Path
 
 from runtime import ERRORS
 import _project
+import roles
 from _flow import VERIFY_OUTPUT, map_checks, project_test_error
 from _flow import ROOT, flow_worktree_changes, git, load_config, read_lock, ticket_path
 
 MAX_ROUNDS = 3
 ROUNDS_EXHAUSTED = 4  # 和前提不符、腳本出錯的 exit 1 分開，autopilot 才知道能不能只擋這張票
 SPEC_ISSUE_PREFIX = "規格問題"
+HELD = 5  # 單一 AI 模式的高風險票：機械驗收已過，等其他家審查
+HELD_REASON = "待跨家審查"
 
 
 SAME_FAILURE_NUDGE = (
@@ -97,6 +103,40 @@ def run_implementer(ticket, lock, cfg, feedback):
     return result.returncode, reply
 
 
+def restore_held(ticket, lock, check_only=False):
+    """取回最近一次「待跨家審查」的成果，不重新實作。可用時回傳 True；check_only 只檢查不取回。"""
+    refs = git("for-each-ref", "--sort=-committerdate", "--format=%(refname)%09%(contents:subject)",
+               f"refs/heads/wip/{ticket}", f"refs/heads/wip/{ticket}-*", cwd=ROOT).splitlines()
+    ref, _, subject = (refs or [""])[0].partition("\t")
+    if not subject.startswith(f"wip: {ticket} {HELD_REASON}"):
+        return False
+
+    def changed(old, new):
+        return set(filter(None, git("diff", "--no-renames", "--name-only", "-z", old, new, cwd=ROOT).split("\0")))
+
+    base = git("rev-parse", f"{ref}^", cwd=ROOT)
+    paths = changed(base, ref)
+    if (not paths or paths & changed(base, "HEAD")
+            or subprocess.run(["git", "merge-base", "--is-ancestor", lock["commit"], base], cwd=ROOT).returncode):
+        print(f"{ref} 的檔案之後又有變動，不自動取回，改為重新實作")
+        return False
+    if check_only:
+        return True
+    present = set(git("ls-tree", "-r", "--name-only", "-z", ref, cwd=ROOT).split("\0"))
+    keep = sorted(paths & present)
+    if keep:
+        git("restore", f"--source={ref}", "--worktree", "--", *keep, cwd=ROOT)
+    for path in paths - present:
+        (ROOT / path).unlink(missing_ok=True)
+    print(f"已取回 {ref.removeprefix('refs/heads/')} 的成果，直接驗收與補審")
+    return True
+
+
+def worktree_state():
+    return {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() if (ROOT / p).is_file() else None
+            for p in flow_worktree_changes()}
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
@@ -116,6 +156,7 @@ def main():
         title = title[len(ticket):].strip()
 
     feedback, previous = "", None
+    solo = cfg.get("_solo")
 
     def failed(stage, output):
         """記下這輪的失敗；和上一輪失敗在同樣的地方時，提醒下一輪換方向（OpenHands 的卡住偵測）。"""
@@ -130,12 +171,20 @@ def main():
 
     source = ticket_path(ticket, cfg).read_text(encoding="utf-8")
     os.environ.update(AI_FLOW_TICKET=ticket, AI_FLOW_VERSION=flow_history.version(source, cfg.get("spec", {}).get("criteria_heading","## 驗收標準")))
+    hold = bool(solo) and policy.risk(source)["level"] == "high"
+    if hold and restore_held(ticket, lock, check_only=True):
+        print(f"{ticket}: 成果已保留，等其他家審查，不重複實作")
+        sys.exit(HELD)
+    restored = not solo and restore_held(ticket, lock)
     for round_no in range(1, MAX_ROUNDS + 1):
         os.environ["AI_FLOW_ROUND"] = str(round_no)
         if lock.get("commit"):
             flow_history.review_slot(ROOT, ticket, lock["commit"], os.environ["AI_FLOW_VERSION"])
         print(f"\n===== 第 {round_no}/{MAX_ROUNDS} 輪：implementer（{cfg['roles']['implementer']}）實作 {ticket} =====")
-        code, reply = run_implementer(ticket, lock, cfg, feedback)
+        if restored:
+            code, reply, restored = 0, "沿用待補審的成果", False
+        else:
+            code, reply = run_implementer(ticket, lock, cfg, feedback)
         if cfg.get("learning") or cfg.get("handoff"):
             _project.guard(ROOT, cfg, flow_worktree_changes())
         if code:
@@ -158,13 +207,20 @@ def main():
             continue
         print(f"跨票回歸通過（{len(regression_tickets(ticket))} 張）")
 
+        if hold:
+            print(f"{ticket}: 單一 AI 模式的高風險票，保留成果等其他家審查")
+            sys.exit(HELD)
+
         # 讓 review 的 git diff HEAD 也看得到新檔案（只標記，不真的加入 index 內容）
         new_files = [p for p in flow_worktree_changes() if not git("ls-files", "--", p, cwd=ROOT)]
         if new_files:
             git("add", "-N", "--", *new_files, cwd=ROOT)
 
         print("\n--- 審查式驗收 review.py ---")
+        before = worktree_state()
         code, output = run_script("review.py", ticket)
+        if worktree_state() != before:
+            raise SystemExit("審查期間工作區改變，保留現場")
         if code == 3:
             sys.exit(3)
         if code != 0:
@@ -176,7 +232,8 @@ def main():
         verdicts = [f"verdicts/{ticket}.{kind}" for kind in ("json", "machine.json", "spec.json", "spec.md")
                     if (ROOT / "verdicts" / f"{ticket}.{kind}").exists()]
         git("add", "--", *files, *verdicts, cwd=ROOT)
-        git("commit", "-q", "-m", f"feat: {ticket} {title}", "--", *files, *verdicts, cwd=ROOT)
+        git("commit", "-q", "-m", f"feat: {ticket} {title}",
+            *(["-m", f"審查：同一家 AI（{solo}），未經跨家審查"] if solo else []), "--", *files, *verdicts, cwd=ROOT)
         print(f"\n{ticket}: 驗收通過，已 commit（{len(files)} 個檔案 + {len(verdicts)} 個 verdict）")
         print(git("log", "-1", "--stat", cwd=ROOT))
         print("\n下一步（使用者）：看過 git log 與 verdicts 後 push")
@@ -187,4 +244,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:  # 在保留額度或寫入 Git 之前擋下未確認的配置
+        roles.require(load_config(), ROOT)
     main()

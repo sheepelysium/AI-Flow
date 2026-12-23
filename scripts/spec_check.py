@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 import os
 import acceptance_policy as policy
 import flow_history as history
+import roles
 from _flow import git, ROOT, ask_agent, load_config, spec_fingerprint, ticket_path
 
 ISSUE_TYPES = {
@@ -220,4 +221,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:  # 在保留額度或寫入 Git 之前擋下未確認的配置
+        roles.require(load_config(), ROOT)
     main()

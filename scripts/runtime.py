@@ -14,6 +14,7 @@ ERRORS = {
     71: "登入失效或權限不足，請確認帳號及授權",
     72: "額度不足或限流，請查詢額度與重置時間",
     73: "連線或服務異常，請稍後再試",
+    74: "模型配置未確認或角色衝突，請執行 scripts/init_flow.py",
     124: "執行逾時，請核對工作區及逾時設定",
 }
 
@@ -159,5 +160,5 @@ def quota_line(name):
 
 
 def show_quota(names):
-    for name in dict.fromkeys(names):
+    for name in dict.fromkeys(n.removesuffix("_review") for n in names):  # 同一帳號只查一次
         print(quota_line(name), flush=True)

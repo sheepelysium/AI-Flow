@@ -67,6 +67,7 @@ else:
     put("ai-flow.toml", config)
     run("git", "add", "--", ".gitignore", "work.py", "train.py", "scripts", "tests", "tickets", "ai-flow.toml")
     run("git", "commit", "-qm", "adopt")
+    run(sys.executable, "scripts/init_flow.py", "--yes")
     return tmp_path, run, put
 
 

@@ -252,3 +252,44 @@ def test_stale_reply_never_rewrites(tmp_path, monkeypatch):
         writer.repair("T01", "## Ticket", "tests.py", {}, [1], review("blocker"))
     assert calls == ["prompts/acceptance_patch.schema.json"]
     assert target.read_text(encoding="utf8") == OLD
+
+
+@pytest.mark.parametrize("wrapper", [dict(response="OK"), dict(response=None), dict(), dict(response={})])
+def test_agy_usage_outside_response(wrapper):
+    u = dict(input_tokens=100, output_tokens=9, cache_read_tokens=40, total_tokens=109)
+    assert hist.usage(json.dumps(wrapper | dict(usage=u))) == dict(input=100, cached=40, output=9, total=109)
+
+
+def test_usage_inside_response_and_missing_values():
+    inner = dict(response=dict(usage=dict(input_tokens=5, output_tokens=1)))
+    assert hist.usage(json.dumps(inner)) == dict(input=5, cached=None, output=1, total=6)
+    unknown = dict(input=None, cached=None, output=None, total=None)
+    for text in ('{"response":"OK"}', '{"response":"OK","usage":null}', '{"usage":{}}', "not json"):
+        assert hist.usage(text) == unknown  # 未知不可當成 0
+
+
+def _spec(*issues):
+    base = dict(type="ambiguous", where="w", detail="d", suggestion="", evidence="")
+    return dict(ticket="T01", verdict="pass", summary="s", issues=[base | i for i in issues], examples=[])
+
+
+@pytest.mark.parametrize("lite", [False, True])
+@pytest.mark.parametrize("severity", ["question", "warning", "suggestion", "core_question"])
+def test_blank_optional_id_is_treated_as_missing(severity, lite):
+    for blank in ("", "  "):
+        result = _spec(dict(severity=severity, id=blank))
+        policy.validate(result, "T01", lite)
+        assert "id" not in result["issues"][0]
+
+
+def test_blocker_ids_stay_strict():
+    missing = _spec(dict(severity="blocker"))
+    policy.validate(missing, "T01")
+    assert len(policy.issue_ids(missing)) == 1
+    padded = _spec(dict(severity="blocker", id=" a "))
+    policy.validate(padded, "T01")
+    assert policy.issue_ids(padded) == ["a"]
+    for bad in ([dict(severity="blocker", id=" ")], [dict(severity="question", id=3)],
+                [dict(severity="blocker", id="a"), dict(severity="blocker", id=" a ")]):
+        with pytest.raises(ValueError):
+            policy.validate(_spec(*bad), "T01")

@@ -1,8 +1,9 @@
-# AI 開發流程設定。切換 agent 只要改 [roles]。
+# AI 開發流程設定。改完角色或模型後，用 scripts/init_flow.py 重新確認。
 
 [roles]
 implementer = "claude"   # claude | codex | copilot（Copilot 僅限完整流程）
-verifier    = "gemini"   # 必須跟 implementer 不同 family，run_agent.py 會檢查
+tester      = "gemini"   # 寫驗收測試。可省略，省略時由 verifier 寫；和實作者同一家時也改由 verifier 寫
+verifier    = "gemini"   # 規格檢查與審查。必須跟 implementer 不同 family
 checker     = "gemini"    # lite.py 動工前的規格檢查；同樣必須跟 implementer 不同 family
 
 [verify]
@@ -41,6 +42,32 @@ family     = "google"
 cmd        = ["agy", "-p", "{prompt}", "--model", "gemini-4-neon-medium", "--output-format", "json",
               "--json-schema", "{schema}"]
 prompt_via = "arg"
+
+# 檢查用的設定：可以讀專案、跑測試，不能用編輯工具改檔。
+# 沒有 Gemini 時，把 tester、verifier、checker 改成另一家的 _review。
+# 沒寫 --model 就用帳號預設模型。單一 AI 模式建議讓審查用不同模型，例如在 cmd 加 "--model", "opus"。
+[agents.claude_review]
+family     = "anthropic"
+cmd        = ["claude", "-p", "--disallowedTools", "Edit,Write,NotebookEdit", "--allowedTools",
+              "Read,Grep,Glob,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(python scripts/verify.py *),Bash(uv run python scripts/verify.py *),Bash(python -m pytest *),Bash(uv run pytest *)"]
+prompt_via = "stdin"
+
+# 盲寫在空資料夾執行，所以要略過 Git 檢查。pytest 需要寫暫存檔，所以用 workspace-write；審查後若有檔案被改會停批。
+[agents.codex_review]
+family     = "openai"
+cmd        = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"]
+prompt_via = "stdin"
+
+# 單一 AI 模式：這個月只有一個訂閱時，用 scripts/init_flow.py --solo claude（或 codex）手動開啟，不會自動切換。
+[solo.claude]
+tester   = "claude_review"
+verifier = "claude_review"
+checker  = "claude_review"
+
+[solo.codex]
+tester   = "codex_review"
+verifier = "codex_review"
+checker  = "codex_review"
 
 # 未驗證：寫範本的機器沒有安裝 Copilot CLI，參數請在公司用 copilot --help 確認。
 # family 請填 Copilot 實際設定使用的模型廠商；如果它底層跑的是 Claude，就填 "anthropic"。

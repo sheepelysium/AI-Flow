@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from unittest.mock import Mock
@@ -14,6 +15,9 @@ sys.path.insert(0, str(BASE / "scripts"))
 import _flow
 import autopilot
 import lite
+import roles
+
+TEMPLATE = BASE / "tests/fixtures/ai-flow.template.toml"  # 不受專案自己的模型設定影響
 
 
 @pytest.fixture
@@ -22,8 +26,8 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(lite, "show_quota", lambda names: None)
     for mod in (_flow, autopilot, lite):
         monkeypatch.setattr(mod, "ROOT", tmp_path)
-    for path in ("ai-flow.toml", ".gitignore"):
-        shutil.copy(BASE / path, tmp_path)
+    shutil.copy(TEMPLATE, tmp_path / "ai-flow.toml")
+    shutil.copy(BASE / ".gitignore", tmp_path)
     (tmp_path / "tickets").mkdir()
     (tmp_path / "tests").mkdir()
     for n, dep in enumerate(["無", "T01", "T02", "無", "無"], 1):
@@ -34,6 +38,7 @@ def project(tmp_path, monkeypatch):
     _flow.git("config", "user.email", "test@example.invalid")
     _flow.git("add", ".")
     _flow.git("commit", "-qm", "base")
+    roles.confirm(_flow.load_config(), tmp_path, ["claude", "codex"])
     monkeypatch.setattr(sys, "argv", ["lite.py", "--pending"])
     calls = []
     issues = {}
@@ -154,8 +159,9 @@ def test_review_blocks_commit(project, monkeypatch, mode):
 
 @pytest.mark.parametrize("code,reply,ok", [(0, "完成", True), (0, "", False), (1, "失敗", False)])
 def test_codex_command(tmp_path, monkeypatch, code, reply, ok):
-    cfg = _flow.load_config()
+    cfg = tomllib.loads(TEMPLATE.read_text(encoding="utf-8"))
     cfg["roles"]["implementer"] = "codex"
+    monkeypatch.setattr(lite, "ROOT", tmp_path)  # 假呼叫不可寫進專案的用量紀錄
     def run(cmd, cwd, payload, timeout):
         assert cmd == ["codex", "exec", "--json", "-", "--sandbox", "workspace-write"]
         assert not payload.startswith("/goal")

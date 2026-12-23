@@ -11,6 +11,7 @@ import json
 import os
 import re
 import flow_history as history
+import roles
 from _flow import read_lock, load_config, ticket_path, git, criterion_numbers
 import sys
 
@@ -142,4 +143,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:  # 在保留額度或寫入 Git 之前擋下未確認的配置
+        roles.require(load_config(), ROOT)
     main()

@@ -1026,6 +1026,7 @@ def test_lite_stops_before_implementation_when_spec_has_blocker(workspace, monke
     monkeypatch.setattr(lite, "flow_worktree_changes", lambda: [])
     monkeypatch.setattr(lite, "ask_agent", checker)
     monkeypatch.setattr(lite, "run_goal", goal)
+    monkeypatch.setattr(_flow.roles, "require", lambda *args, **kwargs: None)  # 配置確認由 test_roles.py 驗證
     monkeypatch.setattr(sys, "argv", ["lite.py", "T30"])
     monkeypatch.setattr(sys.stdout, "reconfigure", Mock())
     monkeypatch.setattr(autopilot, "checked_baseline", lambda: [])

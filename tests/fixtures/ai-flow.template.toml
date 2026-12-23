@@ -1,0 +1,82 @@
+# AI 開發流程設定。改完角色或模型後，用 scripts/init_flow.py 重新確認。
+
+[roles]
+implementer = "claude"   # claude | codex | copilot（Copilot 僅限完整流程）
+tester      = "gemini"   # 寫驗收測試。可省略，省略時由 verifier 寫；和實作者同一家時也改由 verifier 寫
+verifier    = "gemini"   # 規格檢查與審查。必須跟 implementer 不同 family
+checker     = "gemini"    # lite.py 動工前的規格檢查；同樣必須跟 implementer 不同 family
+
+[verify]
+jobs = 4                       # 僅平行跑鎖定回歸。AI_FLOW_JOBS 可設 1～4，外部隱藏測試固定單路
+locked_paths     = ["acceptance"]              # 鎖定後被動到就判定不通過；第一個同時是 --confcutdir
+watch_paths      = ["scripts", "ai-flow.toml"] # 鎖定後有變動只提醒，由人確認
+pytest_config    = "acceptance/pytest.ini"     # 必須放在鎖定路徑內
+pythonpath       = [".", "src"]                # 測試 import 專案程式碼用
+timeout_seconds  = 600
+hidden_tests_dir = ""                          # 選用：專案外的隱藏測試資料夾（絕對路徑）
+
+[spec]
+ticket_path      = "tickets/{ticket}.md"
+criteria_heading = "## 驗收標準"                # 這個標題之前的內容視為「背景與目標」
+reference_docs   = ["GLOSSARY.md", "docs/adr", "tickets"]  # 規格檢查時拿來比對的既有文件，不存在就略過
+
+# 各家的指令。"{prompt}" 會被換成 prompt 內容；prompt_via = "stdin" 則改由 stdin 傳入。
+# "{schema}" 會被換成輸出格式的 JSON Schema 檔路徑；不支援這類參數的 CLI 不用寫，格式會附在 prompt 裡。
+# family 用來判斷「是不是同一家模型」。
+# implement_args：run_ticket.py 用這家當 implementer 時附加的參數（例如允許寫檔）；沒寫就不附加。
+
+[agents.claude]
+family     = "anthropic"
+cmd        = ["claude", "-p"]
+prompt_via = "stdin"
+implement_args = ["--permission-mode", "acceptEdits"]  # run_ticket.py 當 implementer 時附加：允許改檔
+
+[agents.codex]
+family     = "openai"
+cmd        = ["codex", "exec", "--json", "-"]
+implement_args = ["--sandbox", "workspace-write"]
+prompt_via = "stdin"
+
+[agents.gemini]
+family     = "google"
+cmd        = ["agy", "-p", "{prompt}", "--model", "gemini-4-neon-medium", "--output-format", "json",
+              "--json-schema", "{schema}"]
+prompt_via = "arg"
+
+# 檢查用的設定：可以讀專案、跑測試，不能用編輯工具改檔。
+# 沒有 Gemini 時，把 tester、verifier、checker 改成另一家的 _review。
+# 沒寫 --model 就用帳號預設模型。單一 AI 模式建議讓審查用不同模型，例如在 cmd 加 "--model", "opus"。
+[agents.claude_review]
+family     = "anthropic"
+cmd        = ["claude", "-p", "--disallowedTools", "Edit,Write,NotebookEdit", "--allowedTools",
+              "Read,Grep,Glob,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(python scripts/verify.py *),Bash(uv run python scripts/verify.py *),Bash(python -m pytest *),Bash(uv run pytest *)"]
+prompt_via = "stdin"
+
+# 盲寫在空資料夾執行，所以要略過 Git 檢查。pytest 需要寫暫存檔，所以用 workspace-write；審查後若有檔案被改會停批。
+[agents.codex_review]
+family     = "openai"
+cmd        = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"]
+prompt_via = "stdin"
+
+# 單一 AI 模式：這個月只有一個訂閱時，用 scripts/init_flow.py --solo claude（或 codex）手動開啟，不會自動切換。
+[solo.claude]
+tester   = "claude_review"
+verifier = "claude_review"
+checker  = "claude_review"
+
+[solo.codex]
+tester   = "codex_review"
+verifier = "codex_review"
+checker  = "codex_review"
+
+# 未驗證：寫範本的機器沒有安裝 Copilot CLI，參數請在公司用 copilot --help 確認。
+# family 請填 Copilot 實際設定使用的模型廠商；如果它底層跑的是 Claude，就填 "anthropic"。
+[agents.copilot]
+family     = "github"
+cmd        = ["copilot", "-p", "{prompt}"]
+prompt_via = "arg"
+
+[runtime]
+timeout_seconds = 900    # 單次模型 CLI 呼叫上限，與 pytest 的 timeout 分開
+heartbeat_seconds = 15   # 等待子腳本輸出時的心跳
+show_quota = true        # 開跑前只查本批設定的角色。只提示，不切換帳號或模型

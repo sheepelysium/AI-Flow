@@ -83,7 +83,7 @@ def test_full_patch_and_review(tmp_path):
     (tmp_path / "tickets/T01.md").write_text(
         "# T01 fee\nrisk: high\n依賴: 無\n## 驗收標準\n1. double\n", encoding="utf8"
     )
-    cfg = (BASE / "ai-flow.toml").read_text(encoding="utf8").split("[agents.")[0]
+    cfg = (BASE / "tests/fixtures/ai-flow.template.toml").read_text(encoding="utf8").split("[agents.")[0]
     for role, name in (("claude", "worker"), ("gemini", "check")):
         cmd = [sys.executable, str(fake), name, "--schema", "{schema}"]
         cfg += f'\n[agents.{role}]\nfamily="{role}"\ncmd={json.dumps(cmd)}\nprompt_via="stdin"\n'
@@ -95,6 +95,7 @@ def test_full_patch_and_review(tmp_path):
     run("git", "config", "user.email", "offline@example.invalid")
     run("git", "add", ".")
     run("git", "commit", "-qm", "base")
+    run(sys.executable, "scripts/init_flow.py", "--yes")
     run(sys.executable, "scripts/autopilot.py", "T01")
     assert run("git", "tag", "-l", "accept/T01").strip() == "accept/T01"
     assert "feat: T01" in run("git", "log", "--oneline")

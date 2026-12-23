@@ -93,6 +93,8 @@ def cli(tmp_path):
     git("config", "user.email", "offline@example.invalid")
     git("add", "--", ".gitignore", "scripts", "prompts", "tickets", "ai-flow.toml")
     git("commit", "-qm", "base")
+    subprocess.run([sys.executable, "scripts/init_flow.py", "--workers", "claude,codex", "--yes"], cwd=tmp_path,
+                   check=True, capture_output=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     return git, run
 
 

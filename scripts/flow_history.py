@@ -163,8 +163,10 @@ def usage(output):
             "response.completed",
         ):
             continue
-        body = event.get("response", event)
-        u = body.get("usage") if isinstance(body, dict) else None
+        body = event.get("response")
+        if not isinstance(body, dict) or not isinstance(body.get("usage"), dict):
+            body = event  # agy 的 response 是文字，usage 在外層
+        u = body.get("usage")
         if not isinstance(u, dict):
             continue
 
@@ -178,6 +180,8 @@ def usage(output):
             cache = number("cache_read_input_tokens")
             if i is not None:
                 i += (cache or 0) + (number("cache_creation_input_tokens") or 0)
+        if "cache_read_tokens" in u:  # agy 的欄位。input_tokens 不含這一項，未確認計費口徑前不併入 total
+            cache = number("cache_read_tokens")
         details = u.get("input_tokens_details")
         if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
             cache = details["cached_tokens"]

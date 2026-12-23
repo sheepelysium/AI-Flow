@@ -35,6 +35,8 @@ def repo(tmp_path):
     git("commit", "-qm", "base")
     git("push", "-qu", "origin", "main")
     git("commit", "--allow-empty", "-qm", "feat: T01 demo")
+    subprocess.run([sys.executable, "scripts/init_flow.py", "--yes"], cwd=work, check=True, capture_output=True,
+                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
     def run(*args):
         p = subprocess.run([sys.executable, *args], cwd=work, encoding="utf-8", capture_output=True,

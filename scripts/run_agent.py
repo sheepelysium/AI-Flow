@@ -1,6 +1,6 @@
 """用「角色」呼叫 agent，讓流程腳本不必知道現在用的是哪一家。
 
-用法：python scripts/run_agent.py <implementer|verifier> <prompt 檔> [--schema 檔] [--cwd 資料夾] [額外參數 ...]
+用法：python scripts/run_agent.py <implementer|tester|verifier|checker> <prompt 檔> [--schema 檔] [--cwd 資料夾] [額外參數 ...]
   agent 的回覆直接輸出到 stdout，工具錯誤轉為流程錯誤碼。
   --schema  輸出要符合的 JSON Schema 檔；會填進指令裡的 "{schema}"。
             沒給的話，"{schema}" 和它前面那個參數（例如 --json-schema）會一起拿掉。
@@ -18,6 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import roles
 from _flow import ROOT, load_config
 from runtime import ERRORS, classify, invoke, seconds
 
@@ -57,27 +58,18 @@ def main():
     args, extra = parser.parse_known_args()
 
     cfg = load_config()
-    roles, agents = cfg["roles"], cfg["agents"]
-    if args.role not in roles:
-        raise SystemExit(f"未知的角色 {args.role}，可用：{', '.join(roles)}")
+    role_map, agents = cfg["roles"], cfg["agents"]
+    if args.role not in role_map:
+        raise SystemExit(f"未知的角色 {args.role}，可用：{', '.join(role_map)}")
+    roles.require(cfg, ROOT, lite=args.role == "checker")
 
-    implementer, verifier = agents[roles["implementer"]], agents[roles["verifier"]]
-    if implementer["family"] == verifier["family"]:
-        print(f"拒絕執行：implementer 與 verifier 同屬 {verifier['family']}，"
-              "驗收者必須是不同家的模型。請修改 ai-flow.toml。", file=sys.stderr)
-        sys.exit(2)
-
-    if args.role == "checker" and agents[roles["checker"]]["family"] == implementer["family"]:
-        print(f"拒絕執行：checker 與 implementer 同屬 {implementer['family']}。請修改 ai-flow.toml。", file=sys.stderr)
-        sys.exit(2)
-
-    agent = agents[roles[args.role]]
+    agent = agents[role_map[args.role]]
     prompt = args.prompt_file.read_text(encoding="utf-8")
     via_stdin = agent.get("prompt_via", "arg") == "stdin"
     cmd = build_command(agent["cmd"], prompt, args.schema) + extra
     executable = find_executable(cmd[0])
     if executable is None:
-        raise SystemExit(f"找不到指令 {cmd[0]}（角色 {args.role} → {roles[args.role]}）")
+        raise SystemExit(f"找不到指令 {cmd[0]}（角色 {args.role} → {role_map[args.role]}）")
 
     timeout = seconds(cfg, "timeout_seconds", 900)
     if args.probe_timeout:
@@ -95,7 +87,7 @@ def main():
         log_call(ROOT,agent,stage,started,code,out)
     if code:
         status = classify(code, out + "\n" + err)
-        print(f"{roles[args.role]}：{ERRORS[status]}（CLI exit {code}）", file=sys.stderr)
+        print(f"{role_map[args.role]}：{ERRORS[status]}（CLI exit {code}）", file=sys.stderr)
         sys.exit(status)
     if agent["family"] == "openai" and "--json" in cmd:
         out = codex_message(out)

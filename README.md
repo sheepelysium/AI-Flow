@@ -1,8 +1,79 @@
 # AI Flow
 
-用 Python 腳本在 Git 專案中執行逐票開發。實作者與驗收者分工，先鎖定測試，再實作、跑跨票回歸與審查。這是可複用的第一版流程範本，適用於使用 src/ 與 pytest 的專案。
+用 Python 腳本在 Git 專案中執行逐票開發。實作者與驗收者分工，先鎖定測試，再實作、跑跨票回歸與審查。這是可複用的流程範本，適用於使用 src/ 與 pytest 的專案。
 
-## v1.1.1 風險導向驗收\n\n完整版鎖後 Review 依實際缺陷與必要證據分級。複審優先核對既有阻塞，同一鎖跨執行合計最多三次。
+## v1.2.0 角色分工與模型確認
+
+- 新增選用的 tester 角色，專門寫驗收測試。舊設定沒寫 tester 時仍由 verifier 執行。
+- 每個專案確認一次模型配置，沒確認就不呼叫模型。
+- 只有 Claude 或 Codex 其中一個訂閱時，可以手動開啟單一 AI 模式。
+- 正常一張票的模型呼叫次數不變：完整版 5 次，精簡版 3 次。
+
+### 第一次使用：確認模型配置
+
+~~~sh
+python scripts/init_flow.py
+~~~
+
+指令會列出角色與模型，輸入 yes 後生效。確認結果只存在本機的 `.git/config`，複製範本或重新 clone 後要再確認一次。角色、模型指令或可用實作者改變時才會要求重新確認，修改文件、測試或逾時設定不會。沒確認時，會呼叫模型的指令都以退出碼 74 結束。
+
+從 v1.1 升級時，先合併 scripts、prompts 與設定，再執行一次上面的指令。既有票券、鎖定標籤、審查紀錄與歷史資料都不用改。
+
+### 角色
+
+| 角色 | 工作 |
+|---|---|
+| implementer | 寫程式 |
+| tester | 寫驗收測試與補測試 |
+| verifier | 盲寫例子、規格檢查、修正驗收標準、最後審查 |
+| checker | 精簡版動工前的規格檢查 |
+
+tester 和 verifier 可以是同一家。兩者都不能和實作者同一家。tester 撞到實作者時，自動改由 verifier 寫測試並印出原因。verifier 撞到時直接停止，不會自動找替代。
+
+### 依手上的訂閱選擇
+
+| 可用的 AI | 設定 |
+|---|---|
+| Gemini 加上 Claude 或 Codex | 用預設值。實作者是 Codex 時，把 implementer 改成 `codex` 再確認 |
+| 三個都有，想輪流實作 | `python scripts/init_flow.py --workers claude,codex` |
+| 三個都有，想分散 Gemini 用量 | Claude 實作時，把 tester 改成 `codex_review`，verifier 維持 `gemini` |
+| Claude 與 Codex，沒有 Gemini | Claude 實作時，把 tester、verifier、checker 都改成 `codex_review`；反過來就用 `claude_review` |
+| 只有 Claude | `python scripts/init_flow.py --solo claude` |
+| 只有 Codex | `python scripts/init_flow.py --solo codex` |
+
+單一 AI 模式用 `--solo off` 關閉。它只能手動開啟，額度用完時不會自動切換過去。同一家 AI 容易有相同盲點，所以成果頁與提交訊息會標明「同一家 AI 審查」。低、中風險票可以完成。高風險票通過機械驗收後存到 `wip/<ticket>`，不算完成。之後關閉單一 AI 模式並重跑同一張票，會取回成果交給另一家審查，審查通過就不用重新實作。精簡版在這個模式下不接受高風險票。
+
+### 指定模型與費用
+
+`claude -p` 和 `codex exec` 沒有指定模型時，會用帳號或 CLI 的預設模型。要固定模型，在 `ai-flow.toml` 對應的 `cmd` 加上 `"--model", "模型名稱"`。單一 AI 模式建議讓 `claude_review` 或 `codex_review` 使用和實作不同的模型。
+
+額度用完時流程會停批，不會買點數，也不會改用別的模型。供應商是否額外計費由帳號設定決定，指令參數無法保證，請在帳號端設定消費上限。
+
+### 審查權限與對話隔離
+
+`claude_review` 不能使用編輯工具，但可以執行 pytest。`codex_review` 需要寫暫存檔才能跑測試，所以使用 workspace-write。完整版與精簡版都會比對審查前後的工作區，有改動就不提交。2026-12-23 在 Windows 用真正的 Claude 與 Codex 各跑過一張低風險票，單一 AI 模式的完整版都能完成。其他環境請先跑一張小票確認 CLI 權限。
+
+在 Windows 用 Codex 時，它的沙箱讀不到 `AppData` 底下的 Python，而 uv 預設就裝在那裡。先用下面的指令檢查，不會呼叫模型：
+
+~~~powershell
+codex sandbox -- "$PWD\.venv\Scripts\python.exe" -m pytest --version
+~~~
+
+出現 `No Python at` 或「存取被拒」時，由使用者執行一次下面的指令，讓 Codex 沙箱可以讀取並執行 uv 的 Python，但不能修改。只在 Codex 設定裡寫路徑沒有用，因為擋住它的是 Windows 資料夾權限。
+
+~~~powershell
+icacls "$env:APPDATA\uv\python" /grant "CodexSandboxUsers:(OI)(CI)RX"
+~~~
+
+要復原時，把 `/grant "CodexSandboxUsers:(OI)(CI)RX"` 換成 `/remove:g CodexSandboxUsers`。
+
+如果 `~/.codex/config.toml` 設定了 `inherit = "core"`，polars 會因為讀不到處理器架構而無法載入，出現 `unknown feature flag`。在 `ai-flow.toml` 的 codex 與 codex_review 的 `cmd` 加上 `"-c", 'shell_environment_policy.set.PROCESSOR_ARCHITECTURE="AMD64"'` 即可（適用 x64 電腦）。
+
+每次呼叫都是新的程序，預設指令不會接續舊對話。盲寫在空的暫存資料夾執行。CLI 仍可能載入帳號記憶、全域規則，或專案的 `CLAUDE.md` 與 `AGENTS.md`，所以不能保證完全隔離。自訂 `cmd` 時不要加入接續對話的參數。
+
+## v1.1.1 風險導向驗收
+
+完整版鎖後 Review 依實際缺陷與必要證據分級。複審優先核對既有阻塞，同一鎖跨執行合計最多三次。
 
 [使用、恢復與離線驗證](docs/AI-Flow-v1.1.md)涵蓋新舊票相容性、驗收分級、局部修正與五票對照方案。正式 A/B 尚未執行。
 
@@ -17,14 +88,14 @@ python scripts/autopilot.py --help
 
 ## 切換實作者
 
-預設 Claude Code 實作，Gemini（agy）檢查。兩個流程都可加 `--worker codex` 或 `--worker claude` 固定整批。需要途中換手時省略這個參數，在同一個專案另開終端執行 `git config --local aiFlow.worker codex` 或 `git config --local aiFlow.worker claude`。每張票開始時讀取設定，進行中的票及其重試維持原實作者。本機偏好會保留，可用 `git config --local --unset aiFlow.worker` 恢復專案預設。切換只由使用者決定，禁止 agent 自行切換。模型無法使用時不自動換供應商。
+預設 Claude Code 實作，Gemini（agy）寫測試與審查。只能切換到已用 `init_flow.py --workers` 確認的實作者。兩個流程都可加 `--worker codex` 或 `--worker claude` 固定整批。需要途中換手時省略這個參數，在同一個專案另開終端執行 `git config --local aiFlow.worker codex` 或 `git config --local aiFlow.worker claude`。每張票開始時讀取設定，進行中的票及其重試維持原實作者。本機偏好會保留，可用 `git config --local --unset aiFlow.worker` 恢復專案預設。切換只由使用者決定，禁止 agent 自行切換。模型無法使用時不自動換供應商。
 
 Codex 使用 `codex exec` 的 workspace-write 模式，Claude Code 精簡版沿用 /goal。輪數寫在提示內，不是硬性費用限制。
 
 ## 接到既有專案
 
 1. 在目標 Git 專案合併 scripts/、prompts/、ai-flow.toml、docs/ 和 acceptance/ 下的兩份共用設定。先比對同名檔案，保留原有規則與鎖定內容。參考 [規則範本](docs/AGENTS.template.md) 整合到目標專案的 AGENTS.md。
-2. 在 ai-flow.toml 的 [roles] 選擇模型。預設由 Claude 實作、Gemini（agy）驗收。確認兩個 CLI 的登入、實作寫入權限及資料使用授權。
+2. 在 ai-flow.toml 的 [roles] 選擇模型。預設由 Claude 實作、Gemini（agy）驗收。確認各個 CLI 的登入、實作寫入權限及資料使用授權，再執行 `python scripts/init_flow.py` 確認配置。
 3. 依 [票券範本](docs/ticket-範本.md) 建立 tickets/T01.md，列出依賴、輸入及預期結果。將既有行為放入回歸要求，新增驗收案例必須在實作前失敗。先提交設定及票券，保持工作區乾淨。
 4. 確認批次授權後，在目標專案根目錄執行下方範例。這會呼叫外部模型、建立本機提交與驗收標籤，可能消耗額度。預設不推送。只有另獲推送授權才加 --push。push 時遠端有別人新推的 commit，會先接上並重跑已完成票的鎖定測試再推；有衝突或測試沒過就不推。
 
@@ -69,7 +140,7 @@ Lite 遇到可辨識的 pytest 斷言失敗，或審查逐項標示「可修復�
 
 兩條流程都執行 `tests/` 和已完成票的鎖定回歸。`[verify].jobs` 預設 4，僅並行執行互相隔離的 `verify.py --no-write`。可用環境變數 `AI_FLOW_JOBS` 設為 1 到 4 覆寫。隱藏測試目錄啟用時固定為 1。若專案會共用資料庫、連接埠或其他外部資源，請使用 1。升級時請同步更新已複製到目標專案的流程測試，保留業務測試及鎖定標籤。
 
-完整版會在動工前檢查實作者與驗收者能否回應，會各送一次短提示並消耗額度。規格檢查只擋在測試本身時，同一需求版本跨執行最多自動修正 2 次，包含驗收標準修正。驗收標準和背景與目標對不上、而且只有一種合理改法時，verifier 只改驗收標準（背景與目標不動），記在 ticket 的「規格修正紀錄」後以受限 Patch 補充測試，成果頁列入待你過目。牽涉 ticket 的正式規格阻塞，保留測試提交，交由使用者決定；重跑時不用手動刪測試。規格阻塞（鎖定前或後）與三輪實作未通過只擋該票與依賴它的票，其他票照跑；鎖定後才被擋的票，改動存在 `wip/<ticket>` 分支。
+完整版會在動工前確認每個用到的 agent 能否回應，各送一次短提示並消耗額度。同一個 agent 擔任多個角色時只送一次。規格檢查只擋在測試本身時，同一需求版本跨執行最多自動修正 2 次，包含驗收標準修正。驗收標準和背景與目標對不上、而且只有一種合理改法時，verifier 只改驗收標準（背景與目標不動），記在 ticket 的「規格修正紀錄」後以受限 Patch 補充測試，成果頁列入待你過目。牽涉 ticket 的正式規格阻塞，保留測試提交，交由使用者決定；重跑時不用手動刪測試。規格阻塞（鎖定前或後）與三輪實作未通過只擋該票與依賴它的票，其他票照跑；鎖定後才被擋的票，改動存在 `wip/<ticket>` 分支。
 
 ## 目前限制
 
@@ -97,6 +168,7 @@ python scripts/autopilot.py --quota
 | 71 | 登入或權限異常 | 檢查帳號並重新登入 |
 | 72 | 額度或請求頻率限制 | 查詢剩餘額度及重置時間 |
 | 73 | 網路或服務異常 | 確認連線與服務狀態 |
+| 74 | 模型配置未確認或角色衝突 | 執行 `python scripts/init_flow.py` |
 | 124 | 執行逾時 | 檢查工作區與時間上限 |
 
 模型 CLI 以失敗訊息分類。上述錯誤會停止批次，不會交給實作者重寫，也不會推送。既有的規格檢查、測試修正及正常驗收重試仍照原流程。若中斷留下未提交變更，先確認內容再重新授權執行。監控僅涵蓋 AI Flow 腳本，專案業務程式直接呼叫的模型需另外處理。

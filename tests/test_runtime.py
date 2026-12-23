@@ -55,6 +55,8 @@ def test_failed_model_cli(tmp_path, text, expected):
     (tmp_path/"ai-flow.toml").write_text(
         '[roles]\nimplementer="fake"\nverifier="stub"\n[agents.fake]\nfamily="a"\n'
         'prompt_via="stdin"\ncmd=' + json.dumps(cmd) + '\n[agents.stub]\nfamily="b"\n')
+    subprocess.run([sys.executable, "scripts/init_flow.py", "--yes"], cwd=tmp_path, check=True, capture_output=True,
+                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     proc = subprocess.run([sys.executable, "scripts/run_agent.py", "implementer", "prompt.md"],
                           cwd=tmp_path, capture_output=True, encoding="utf-8",
                           env={**os.environ, "PYTHONIOENCODING":"utf-8"}, timeout=15)

@@ -31,6 +31,7 @@ from _flow import VERIFY_OUTPUT, add_worker_option, map_checks, project_test_err
 from _flow import (FIX_LOG_HEADING, ROOT, flow_worktree_changes, git, load_config, rewrite_feedback, spec_fingerprint,
                    ticket_path)
 
+from run_ticket import HELD, HELD_REASON
 from runtime import ERRORS, seconds, show_quota, terminate
 
 RECORD = ROOT / "docs" / "授權紀錄.md"
@@ -41,8 +42,9 @@ STATE = {"tickets": {}, "order": [], "started": None, "push": None, "current": N
 STAGES = ["寫測試", "規格檢查", "鎖定", "實作", "機械驗收", "跨票回歸", "審查", "完成"]
 PASS = {"done", "skipped"}
 LABELS = {"waiting": "等待前置條件", "done": "完成", "skipped": "已完成過", "stop": "停止", "running": "執行中",
-          "pending": "未執行", "blocked": "規格阻塞", "failed": "驗收未通過", "dependency": "依賴未通過"}
-BLOCKING = {"blocked", "failed"}  # 只擋這張票和依賴它的票，其他票照跑
+          "pending": "未執行", "blocked": "規格阻塞", "failed": "驗收未通過", "dependency": "依賴未通過",
+          "held": "待跨家補審"}
+BLOCKING = {"blocked", "failed", "held"}  # 只擋這張票和依賴它的票，其他票照跑
 TICKET_ID = r"T\d+"
 
 # 子腳本輸出的關鍵字 → 階段
@@ -360,7 +362,7 @@ PROBE_TIMEOUT = 180
 
 
 def agent_failures(cfg):
-    """開跑前各送一個短 prompt 給 implementer 與 verifier，回傳 [(角色, 原因)]；都正常時回傳空清單。
+    """開跑前對這批用到的每個 agent 各送一個短 prompt，回傳 [(角色, 原因)]；都正常時回傳空清單。
 
     登入過期、額度用完、CLI 沒裝，都會在這裡先被擋下，不會等到寫測試或實作到一半才失敗。
     只檢查回覆裡有沒有指定的字串，不要求格式，所以把結果包成 JSON 的 CLI 也能通過。
@@ -369,8 +371,12 @@ def agent_failures(cfg):
     with tempfile.TemporaryDirectory() as tmp:
         prompt_file = Path(tmp) / "probe.md"
         prompt_file.write_text(f"這是連線測試，不需要讀任何檔案。請只回覆這一串字：{PROBE_TOKEN}", encoding="utf-8")
-        for role in ("implementer", "verifier"):
-            name = f"{role}（{cfg['roles'][role]}）"
+        groups = {}  # 同一個 agent 擔任多個角色時只探測一次
+        for role in ("implementer", "tester", "verifier"):
+            if role in cfg["roles"]:
+                groups.setdefault(cfg["roles"][role], []).append(role)
+        for agent, names in groups.items():
+            role, name = names[0], f"{'、'.join(names)}（{agent}）"
             try:
                 result = subprocess.run(
                     [sys.executable, str(ROOT / "scripts" / "run_agent.py"), role, str(prompt_file),
@@ -388,7 +394,7 @@ def agent_failures(cfg):
     return failures
 
 
-def shelve_attempt(ticket):
+def shelve_attempt(ticket, reason="未通過的實作"):
     """把未通過的票留在工作區的改動存成 wip/<ticket> 分支，再把工作區還原成 HEAD，下一張票才能開始。
 
     run_ticket.py 開始前已確認工作區乾淨，所以這時的改動都來自這張票的實作。
@@ -408,8 +414,8 @@ def shelve_attempt(ticket):
             subprocess.run(["git", *args], cwd=ROOT, env=env, check=True, capture_output=True)
         tree = subprocess.run(["git", "write-tree"], cwd=ROOT, env=env, check=True, capture_output=True,
                               encoding="utf-8").stdout.strip()
-    commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"wip: {ticket} 未通過的實作（autopilot 保存）", cwd=ROOT)
-    git("update-ref", "-m", f"autopilot: {ticket} 未通過", f"refs/heads/{branch}", commit, "", cwd=ROOT)
+    commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"wip: {ticket} {reason}（autopilot 保存）", cwd=ROOT)
+    git("update-ref", "-m", f"autopilot: {ticket} {reason}", f"refs/heads/{branch}", commit, "", cwd=ROOT)
     in_head = [p for p in paths if git("ls-tree", "--name-only", "HEAD", "--", p, cwd=ROOT)]
     added = [p for p in paths if p not in in_head]
     if added:
@@ -460,11 +466,15 @@ def run_ticket_pipeline(ticket, cfg):
         return "stop", ERRORS[code], code
     if code == 3:
         return "blocked", f"鎖定後實作或審查回報規格問題，見 verdicts/ 與執行輸出；{shelve_attempt(ticket)}", 3
+    if code == HELD:
+        return "held", ("單一 AI 模式不完成高風險票。機械驗收與回歸已通過，換回其他家審查後重跑本票即可補審；"
+                        + shelve_attempt(ticket, HELD_REASON)), 3
     if code == 4:
         return "failed", f"3 輪實作都沒通過；{shelve_attempt(ticket)}", 1
     if code != 0:
         return "stop", f"實作驗收沒通過（exit {code}）", 1
-    return "done", "verify＋review pass，已 commit", 0
+    solo = cfg.get("_solo")
+    return "done", "verify＋review pass，已 commit" + (f" · 同一家 AI 審查（{solo}）" if solo else ""), 0
 
 
 def section(text, heading):
@@ -604,7 +614,9 @@ def execute(tickets, dependencies, cfg, push, milestone):
             with ticket_worker(cfg) as current:
                 status, note, code = run_ticket_pipeline(ticket, current)
         except (OSError, SystemExit, subprocess.CalledProcessError) as exc:
-            status, note, code = "stop", f"流程失敗：{exc}", 1
+            reason = exc.code if isinstance(exc, SystemExit) else None
+            code = reason if reason in ERRORS else 1
+            status, note = "stop", ERRORS.get(code, f"流程失敗：{exc}")
         stage = "完成" if status in PASS else STATE["tickets"][ticket]["stage"]
         update(ticket, status=status, note=note, stage=stage)
         STATE["current"] = None
@@ -672,6 +684,8 @@ def main():
     if not re.fullmatch(r"[\w-]+", milestone):
         parser.error("里程碑名稱只能使用文字、數字、底線與連字號")
     dependencies = preflight(args.tickets, cfg)
+    with ticket_worker(cfg, quiet=True):
+        pass  # 配置沒確認就在跑測試、呼叫模型與寫入 Git 之前結束
     dirty = flow_worktree_changes()
     if dirty:
         raise SystemExit("工作目錄有未 commit 的變動，請先處理：\n  " + "\n  ".join(dirty))
@@ -692,7 +706,7 @@ def main():
                 held.add(t)
         if waits and all(t in held or has_feat_commit(t) for t in args.tickets):
             sys.exit(execute(args.tickets, dependencies, cfg, args.push, milestone))
-    print("開跑前檢查：implementer 與 verifier 的 CLI 能不能用", flush=True)
+    print("開跑前檢查：各角色的 CLI 能不能用", flush=True)
     with ticket_worker(cfg) as current:
         if cfg.get("runtime", {}).get("show_quota", False):
             show_quota(current["roles"].values())

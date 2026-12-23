@@ -17,6 +17,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import roles
 from runtime import ERRORS, classify
 
 
@@ -108,7 +109,7 @@ def load_config():
         if worker not in ("claude", "codex", "copilot"):
             raise SystemExit("未知的實作者：" + worker)
         cfg["roles"]["implementer"] = worker
-    return cfg
+    return roles.apply(cfg, ROOT)
 
 
 def add_worker_option(parser, lite=False):
@@ -118,20 +119,29 @@ def add_worker_option(parser, lite=False):
 
 
 @contextmanager
-def ticket_worker(cfg):
-    """在票與票之間切換，子程序與重試沿用同一個實作者。"""
+def ticket_worker(cfg, quiet=False):
+    """在票與票之間切換，子程序與重試沿用同一個實作者。每次都重新檢查角色與確認狀態。"""
     if "_worker_override" not in cfg:
         yield cfg
         return
-    worker = cfg["_worker_override"] or git("config", "--local", "--get", "aiFlow.worker",
+    solo = cfg.get("_solo", "")
+    if solo and cfg["_worker_override"] not in (None, "", solo):
+        print(f"目前是單一 AI 模式（{solo}），不能指定 --worker {cfg['_worker_override']}", file=sys.stderr)
+        raise SystemExit(roles.INVALID)
+    worker = solo or cfg["_worker_override"] or git("config", "--local", "--get", "aiFlow.worker",
                                             cwd=ROOT, check=False) or cfg["roles"].get("implementer", "claude")
     if worker not in ("claude", "codex", "copilot"):
         raise SystemExit(f"無效的 aiFlow.worker：{worker}")
-    current = dict(cfg, roles=dict(cfg["roles"], implementer=worker))
+    current = dict(cfg, roles=dict(cfg.get("_roles", cfg["roles"]), implementer=worker))
+    current["roles"], notes = roles.resolve(current, solo)
+    roles.require(current, ROOT, lite=cfg.get("_lite", False))
     previous = os.environ.get("AI_FLOW_TICKET_WORKER")
     os.environ["AI_FLOW_TICKET_WORKER"] = worker
     try:
-        print(f"實作 {worker} / 檢查 {current['roles']['verifier']}", flush=True)
+        if not quiet:
+            print(f"實作 {worker} / 檢查 {current['roles']['verifier']}" + ("（單一 AI 模式）" if solo else ""), flush=True)
+            for note in notes:
+                print(f"  {note}", flush=True)
         yield current
     finally:
         if previous is None:

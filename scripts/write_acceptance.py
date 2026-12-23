@@ -41,6 +41,7 @@ from pathlib import Path
 import re
 from datetime import date
 
+import roles
 from _flow import (FIX_LOG_HEADING, ROOT, ask_agent, copy_worktree, criteria_fix_issues, criterion_numbers, git,
                    load_config, parse_junit, precheck_cases, rewrite_feedback, run_pytest, spec_fingerprint,
                    tag_name, ticket_path)
@@ -167,7 +168,7 @@ def repair(ticket, prompt, path, cfg, criteria, spec):
         "否則在唯一的原文 anchor 前插入參數化的額外常值。禁止改動舊案例、門檻、skip、xfail 或共用邏輯。"
         f"\npath={path}\nbase={policy.digest(old)}\nids={json.dumps(ids)}\n"
         + json.dumps([i for i in spec["issues"] if i["severity"] == "blocker"], ensure_ascii=False))
-    reply = ask_agent("verifier", prompt, "prompts/acceptance_patch.schema.json")
+    reply = ask_agent(test_writer(cfg), prompt, "prompts/acceptance_patch.schema.json")
     code = acceptance_patch.apply(reply, ticket, path, old, ids)
     result = dict(test_code=code, shells=[], notes=[])
     error, count = try_generated(result, path, cfg, criteria)
@@ -178,14 +179,20 @@ def repair(ticket, prompt, path, cfg, criteria, spec):
     return result, count
 
 
+def test_writer(cfg):
+    """寫測試的角色。沒有設定 tester 時沿用 verifier。"""
+    return "tester" if "tester" in cfg.get("roles", {}) else "verifier"
+
+
 def generate(ticket, prompt, test_path, cfg, criteria):
-    """請 verifier 產生測試並在暫存目錄做機械檢查。回傳 (verifier 的回覆, 測試數)；都不合格回傳 (None, 0)。"""
+    """請 tester 產生測試並在暫存目錄做機械檢查。回傳 (回覆, 測試數)；都不合格回傳 (None, 0)。"""
+    writer = test_writer(cfg)
     feedback = ""
     for attempt in range(1, MAX_ATTEMPTS + 1):
         os.environ["AI_FLOW_ROUND"] = "0"
         os.environ["AI_FLOW_ATTEMPT"] = str(attempt)
-        print(f"[{attempt}/{MAX_ATTEMPTS}] 請 verifier（{cfg['roles']['verifier']}）撰寫 {ticket} 驗收測試…")
-        result = ask_agent("verifier", prompt + feedback, "prompts/write_acceptance.schema.json")
+        print(f"[{attempt}/{MAX_ATTEMPTS}] 請 {writer}（{cfg['roles'][writer]}）撰寫 {ticket} 驗收測試…")
+        result = ask_agent(writer, prompt + feedback, "prompts/write_acceptance.schema.json")
         if (result.get("ticket") != ticket or not isinstance(result.get("shells"), list)
                 or not isinstance(result.get("test_code"), str)):
             error = "回傳格式不符"
@@ -398,4 +405,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:  # 在保留額度或寫入 Git 之前擋下未確認的配置
+        roles.require(load_config(), ROOT)
     main()
