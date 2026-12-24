@@ -6,7 +6,7 @@
 
 ## 動工前
 
-1. 讀 `tickets/<ticket>.md`、`AGENTS.md`，以及鎖定的測試 <tests>。
+1. 讀 `tickets/<ticket>.md` 與鎖定的測試 <tests>。若尚未載入 `AGENTS.md`，先讀取共用規則。
 2. 在 ticket 的「理解」段落用自己的話複述目標；遇到歧義選最保守的做法，記在「assumptions」段落。
    ticket 的其他段落不要改。
 

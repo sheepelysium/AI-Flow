@@ -160,6 +160,9 @@ def test_usage_dedup_missing_cache_and_timeout(tmp_path, monkeypatch):
     )
     text = event + "\n" + event
     assert hist.usage(text) == dict(input=100, cached=80, output=10, total=110)
+    child = json.dumps(dict(type="result", parent_tool_use_id="sub", usage=dict(total_tokens=4)))
+    assert hist.usage(child)["total"] is None
+    assert hist.usage(text + "\n" + child)["total"] == 110
     assert hist.usage("plain text")["total"] is None
     assert (
         hist.usage(
@@ -293,3 +296,13 @@ def test_blocker_ids_stay_strict():
                 [dict(severity="blocker", id="a"), dict(severity="blocker", id=" a ")]):
         with pytest.raises(ValueError):
             policy.validate(_spec(*bad), "T01")
+
+
+@pytest.mark.parametrize("cached", [40, 120])
+def test_agy_cache_not_subtracted_twice(tmp_path, cached):
+    payload = json.dumps(dict(response="done", usage=dict(input_tokens=100, cache_read_tokens=cached,
+                                                         output_tokens=9, thinking_tokens=7, total_tokens=109)))
+    hist.log_call(tmp_path, dict(family="google"), "spec_check", datetime.now(timezone.utc), 0, payload)
+    with hist.database(tmp_path) as db:
+        row = json.loads(db.execute("SELECT data FROM calls").fetchone()[0])
+        assert (row["input"], row["cached"], row["uncached"], row["total"]) == (100, cached, 100, 109)

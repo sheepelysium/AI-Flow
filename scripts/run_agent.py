@@ -13,7 +13,7 @@
 import argparse
 from datetime import datetime, timezone
 from flow_history import codex_message, log_call
-import os
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -36,6 +36,33 @@ def build_command(template, prompt, schema):
         else:
             cmd.append(part)
     return cmd
+
+
+def prepare_prompt(template, prompt, schema):
+    """CLI 已經接收 schema 路徑時，避免再把同一份格式塞進上下文。"""
+    if not schema or "{schema}" in template:
+        return prompt
+    body = Path(schema).read_text(encoding="utf-8").strip()
+    return (prompt + "\n\n## 輸出格式\n\n只輸出一份符合以下 JSON Schema 的 JSON，不要有其他文字。\n\n"
+            f"```json\n{body}\n```\n")
+
+
+def claude_reply(output):
+    """先記錄原始 usage，再只交出最終答覆，保留「規格問題」等停止訊號。"""
+    try:
+        event = json.loads(output)
+    except ValueError:
+        raise SystemExit(70)
+    if not isinstance(event, dict) or event.get("type") != "result":
+        raise SystemExit(70)
+    if event.get("is_error") or event.get("subtype") != "success":
+        raise SystemExit(classify(1, str(event.get("result", ""))))
+    if isinstance(event.get("structured_output"), dict):
+        return json.dumps(event["structured_output"], ensure_ascii=False)
+    reply = event.get("result")
+    if not isinstance(reply, str) or not reply.strip():
+        raise SystemExit(70)
+    return reply
 
 
 def find_executable(name):
@@ -65,8 +92,15 @@ def main():
 
     agent = agents[role_map[args.role]]
     prompt = args.prompt_file.read_text(encoding="utf-8")
+    prompt = prepare_prompt(agent["cmd"], prompt, args.schema)
     via_stdin = agent.get("prompt_via", "arg") == "stdin"
     cmd = build_command(agent["cmd"], prompt, args.schema) + extra
+    claude_json = False
+    if agent["family"] == "anthropic" and Path(cmd[0]).stem.lower() == "claude" and "-p" in cmd:
+        if not any(x == "--output-format" or x.startswith("--output-format=") for x in cmd):
+            cmd += ["--output-format", "json"]
+        claude_json = "--output-format=json" in cmd or any(
+            a == "--output-format" and b == "json" for a, b in zip(cmd, cmd[1:]))
     executable = find_executable(cmd[0])
     if executable is None:
         raise SystemExit(f"找不到指令 {cmd[0]}（角色 {args.role} → {role_map[args.role]}）")
@@ -89,6 +123,8 @@ def main():
         status = classify(code, out + "\n" + err)
         print(f"{role_map[args.role]}：{ERRORS[status]}（CLI exit {code}）", file=sys.stderr)
         sys.exit(status)
+    if claude_json:
+        out = claude_reply(out)
     if agent["family"] == "openai" and "--json" in cmd:
         out = codex_message(out)
         if not out.strip():

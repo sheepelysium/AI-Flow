@@ -2,6 +2,15 @@
 
 用 Python 腳本在 Git 專案中執行逐票開發。實作者與驗收者分工，先鎖定測試，再實作、跑跨票回歸與審查。這是可複用的流程範本，適用於使用 src/ 與 pytest 的專案。
 
+## v1.2.1 減少重複提示與無效重試
+
+- 設定含 `{schema}` 的 CLI 直接接收檔案路徑，其餘 CLI 保留提示內的完整格式。沿用原有輸出檢查。
+- Lite 的 Claude 實作每次以 `--max-turns` 限制輪數，預設 30。主對話正式回報「需要：」且沒有待完成工具時提前停止，依既有阻塞與 WIP 流程處理。達輪數上限不算通過。
+- 公開測試失敗時，回饋包含測試名稱、參數、斷言與可取得的行號。比對失敗項目時忽略耗時及暫存路徑。隱藏測試仍只提供通過狀態及統計。
+- 完整版預設 Claude 用 JSON 回傳用量，流程仍只傳遞最後答覆。agy 的快取讀取獨立記錄，沿用專案口徑，不再從 input 重扣。提前中止未取得完整用量時留空，舊紀錄不回填。
+
+升級時同步合併 scripts、prompts、tests、integration 和 docs。將[精簡共用規則](docs/AGENTS.template.md)合併到專案 AGENTS.md，保留業務與學習約定。[批次操作手冊](docs/OPERATOR.md)供主對話按需讀取，無須在 CLAUDE.md 全文匯入。既有角色、驗收標籤、修正上限和回歸方式維持不變。
+
 ## v1.2.0 角色分工與模型確認
 
 - 新增選用的 tester 角色，專門寫驗收測試。舊設定沒寫 tester 時仍由 verifier 執行。
@@ -90,7 +99,7 @@ python scripts/autopilot.py --help
 
 預設 Claude Code 實作，Gemini（agy）寫測試與審查。只能切換到已用 `init_flow.py --workers` 確認的實作者。兩個流程都可加 `--worker codex` 或 `--worker claude` 固定整批。需要途中換手時省略這個參數，在同一個專案另開終端執行 `git config --local aiFlow.worker codex` 或 `git config --local aiFlow.worker claude`。每張票開始時讀取設定，進行中的票及其重試維持原實作者。本機偏好會保留，可用 `git config --local --unset aiFlow.worker` 恢復專案預設。切換只由使用者決定，禁止 agent 自行切換。模型無法使用時不自動換供應商。
 
-Codex 使用 `codex exec` 的 workspace-write 模式，Claude Code 精簡版沿用 /goal。輪數寫在提示內，不是硬性費用限制。
+Codex 使用 `codex exec` 的 workspace-write 模式，Claude Code 精簡版沿用 /goal。Lite 的 Codex 輪數只寫在提示內。兩者均保留逾時限制，輪數不代表費用上限。
 
 ## 接到既有專案
 

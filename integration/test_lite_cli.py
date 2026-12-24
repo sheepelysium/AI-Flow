@@ -43,6 +43,16 @@ if scenario == "mixed" and ticket == "T01":
     subprocess.run(["git", "config", "--local", "aiFlow.worker", "codex"], check=True)
 
 Path(ticket + ".py").write_text("ok=True\n")
+if scenario in ("blocked_live", "maxed") and ticket == "T01":
+    assert sys.argv[sys.argv.index("--max-turns")+1] == "7"
+    if scenario == "maxed":
+        print(json.dumps(dict(type="result", subtype="error_max_turns", is_error=True, num_turns=7)))
+        sys.exit(1)
+    print("x" * 100000, file=sys.stderr, flush=True)
+    print(json.dumps(dict(type="assistant", message=dict(stop_reason="end_turn", content=[
+        dict(type="text", text="需要：決定金額單位")]))), flush=True)
+    time.sleep(20)  # 超過 CLI 逾時前應已阻塞並保留成果
+    sys.exit(1)
 wrong = scenario == "mixed" and ticket == "T04"
 Path(f"tests/test_{ticket}.py").write_text(
     f"from {ticket} import ok\ndef test_ok(): assert ok is {not wrong}\n")
@@ -160,3 +170,18 @@ def test_completed_batch_retries_push_without_worker_calls(cli, tmp_path):
     assert git("rev-parse", "HEAD") == head
     assert git("--git-dir", str(remote), "show", f"{branch}:reports/lite-T01.md")
     assert calls.read_bytes() == before
+
+
+@pytest.mark.parametrize("scenario,expected", [("blocked_live", 3), ("maxed", 1)])
+def test_lite_stops_without_review_and_preserves_wip(cli, tmp_path, scenario, expected):
+    git, run = cli
+    result = run(scenario, "T01", "T04", "--max-turns", "7")
+    assert result.returncode == expected
+    assert git("show", "wip/T01:T01.py") == "ok=True"
+    assert not git("log", "--oneline", "--grep=^feat: T01 ")
+    assert git("log", "--oneline", "--grep=^feat: T04 ")
+    assert (tmp_path / ".cache/calls").read_text().count("T01 gemini") == 1
+    if scenario == "blocked_live":
+        assert "需要：決定金額單位" in (tmp_path / "reports/待決定.md").read_text(encoding="utf-8")
+        log = json.loads((tmp_path / ".cache/lite/T01.jsonl").read_text())
+        assert log["exit"] == "blocked" and log["usage"]["total"] is None

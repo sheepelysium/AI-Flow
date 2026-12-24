@@ -34,8 +34,64 @@ GOAL = (
     "只用這個專案的執行環境，不要搜尋或借用其他專案的套件；"
     "若使用者看得到的用法或輸出有變，請同步更新 README。"
     "{questions}"
-    "不要修改 scripts/、prompts/、AGENTS.md、CLAUDE.md、ai-flow.toml。不要 git commit，也不要 git push。或者已經做了 {max_turns} 輪就停止。"
+    "不要修改 scripts/、prompts/、AGENTS.md、CLAUDE.md、ai-flow.toml。不要 git commit，也不要 git push。"
+    "達到 {max_turns} 輪或已正式回報「需要:」就停止，回報後不再呼叫工具。"
 )
+
+REQUEST = re.compile(r"^需要\s*[:：]\s*\S")
+
+
+def assistant_text(event, pending):
+    """串流與事後解析共用同一判準，工具執行中、子代理及部分回覆不算。"""
+    if not isinstance(event, dict) or event.get("parent_tool_use_id"):
+        return ""
+    msg = event.get("message")
+    if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+        return ""
+    blocks = msg["content"]
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if event.get("type") == "assistant" and block.get("type") == "tool_use":
+            pending.add(str(block.get("id")))
+        elif event.get("type") == "user" and block.get("type") == "tool_result":
+            pending.discard(str(block.get("tool_use_id")))
+    if (pending or event.get("type") != "assistant" or event.get("error")
+            or msg.get("role", "assistant") != "assistant" or msg.get("stop_reason") not in (None, "end_turn")):
+        return ""
+    if any(not isinstance(b, dict) or b.get("type") not in ("text", "thinking", "redacted_thinking")
+           for b in blocks):
+        return ""
+    return "\n".join(b["text"] for b in blocks if b.get("type") == "text"
+                      and isinstance(b.get("text"), str)).strip()
+
+
+def stop_on_request():
+    pending = set()
+
+    def check(line):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        return bool(REQUEST.match(assistant_text(event, pending)))
+
+    return check
+
+
+def limit_turns(cmd, maximum):
+    """合併使用者已有的輪數限制，不放寬較嚴的設定。"""
+    args = []
+    parts = iter(cmd)
+    for part in parts:
+        if part == "--max-turns" or part.startswith("--max-turns="):
+            value = next(parts, "") if part == "--max-turns" else part.partition("=")[2]
+            if not value.isdecimal() or int(value) < 1:
+                raise SystemExit("Claude --max-turns 必須為正整數")
+            maximum = min(maximum, int(value))
+        else:
+            args.append(part)
+    return args + ["--max-turns", str(maximum)]
 
 
 def check_spec(ticket, ticket_file, cfg):
@@ -90,6 +146,7 @@ def run_goal(ticket, ticket_file, questions, max_turns, cfg, log, repair=""):
     cmd[0] = executable
     if worker == "claude":
         cmd += ["--permission-mode", "auto", "--output-format", "stream-json", "--verbose"]
+        cmd = limit_turns(cmd, max_turns)
     else:
         cmd += agent.get("implement_args", [])
     payload = goal if agent.get("prompt_via") == "stdin" else ""
@@ -97,7 +154,8 @@ def run_goal(ticket, ticket_file, questions, max_turns, cfg, log, repair=""):
     start = datetime.now(timezone.utc)
     code, out = "interrupted", ""
     try:
-        code, out, err = invoke(cmd, ROOT, payload, seconds(cfg, "timeout_seconds", 900))
+        options = {"stop_when": stop_on_request()} if worker == "claude" else {}
+        code, out, err = invoke(cmd, ROOT, payload, seconds(cfg, "timeout_seconds", 900), **options)
     finally:
         history.log_call(ROOT, agent, "lite", start, code, out)
         log.write_text(json.dumps(dict(exit=code, usage=history.usage(out)))+"\n", encoding="utf-8")
@@ -108,7 +166,9 @@ def run_goal(ticket, ticket_file, questions, max_turns, cfg, log, repair=""):
             raise SystemExit(classify(code, err + "\n" + out))
         return {"subtype": "success"}, out.strip()
     result, reply = parse_claude(out)
-    if not code and result.get("subtype") == "error_max_turns":
+    if code == "blocked" and REQUEST.match(reply):
+        return {"subtype": "blocked"}, reply
+    if code in (0, 1) and result.get("subtype") == "error_max_turns":
         return result, reply
     if code or not result or result.get("is_error") or result.get("subtype") != "success":
         raise SystemExit(classify(code, err + "\n" + str(result.get("result") or out[-1500:])))
@@ -118,26 +178,20 @@ def run_goal(ticket, ticket_file, questions, max_turns, cfg, log, repair=""):
 def parse_claude(out):
     """保留任何一輪開頭的「需要」，避免最後一輪空白或 success 誤蓋衝突。"""
     result, reply, request = {}, "", ""
+    pending = set()
     for line in out.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(event, dict):
+        if not isinstance(event, dict) or event.get("parent_tool_use_id"):
             continue
         if event.get("type") == "result":
             result = event
-        elif event.get("type") == "assistant":
-            message = event.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(content, list):
-                continue
-            texts = [c["text"] for c in content if isinstance(c, dict)
-                     and c.get("type") == "text" and isinstance(c.get("text"), str)]
-            for t in texts:
-                if re.match(r"^需要\s*[:：]", t.strip()):
-                    request = t.strip()
-            reply = next((t.strip() for t in reversed(texts) if t.strip()), reply)
+        elif text := assistant_text(event, pending):
+            reply = text
+            if REQUEST.match(text):
+                request = text
     final = str(result.get("result") or "").strip()
     if re.match(r"^需要\s*[:：]", final):
         request = final
@@ -203,7 +257,8 @@ def post_checks(ticket, cfg):
 def write_report(ticket, lines):
     out = ROOT / "reports" / f"lite-{ticket}.md"
     out.parent.mkdir(exist_ok=True)
-    lines = [*lines, "", history.totals(ROOT, ticket)]
+    version = os.getenv("AI_FLOW_VERSION") if os.getenv("AI_FLOW_TICKET") == ticket else None
+    lines = [*lines, "", history.totals(ROOT, ticket, version)]
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
 
@@ -439,7 +494,7 @@ def main():
     parser.add_argument("--pending", action="store_true")
     parser.add_argument("--push", action=argparse.BooleanOptionalAction, default=False,
                         help="僅本批已授權且全部通過才推送")
-    parser.add_argument("--max-turns", type=int, default=30, help="提示輪數，硬性限制見 runtime.timeout_seconds")
+    parser.add_argument("--max-turns", type=int, default=30, help="Claude 每次實作的硬上限，Codex 為提示輪數")
     parser.add_argument("--quota", action="store_true", help="只查詢額度")
     add_worker_option(parser, lite=True)
     args = parser.parse_args()

@@ -25,6 +25,15 @@ def test_timeout(tmp_path):
     assert code == 0 and out.strip() == "abc"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 程序群組")
+def test_stream_timeout_when_tool_keeps_pipes_after_cli_exit(tmp_path):
+    import time
+    script = "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)'])"
+    start = time.monotonic()
+    code, _, _ = runtime.invoke([sys.executable, "-c", script], tmp_path, "", .4, stop_when=lambda _: False)
+    assert code == 124 and time.monotonic() - start < 4
+
+
 def test_heartbeat_and_ticket_counts(tmp_path, monkeypatch, capsys):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -97,3 +106,57 @@ def test_service_errors_stop_batch(monkeypatch, code):
 def test_invalid_time(key):
     with pytest.raises(SystemExit):
         runtime.seconds({"runtime":{key:0}}, key, 10)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_schema_transmitted_once(tmp_path, monkeypatch, native):
+    import _flow
+    import run_agent
+
+    schema = tmp_path / "shape.json"
+    schema.write_text('{"type":"object","description":"unique_marker"}')
+    template = ["agy", "-p", "{prompt}", "--json-schema", "{schema}"] if native else ["codex", "exec", "-"]
+    monkeypatch.setattr(_flow, "ROOT", tmp_path)
+
+    def intercept(cmd, **kwargs):
+        prompt = Path(cmd[3]).read_text(encoding="utf-8")
+        assert "unique_marker" not in prompt
+        path = cmd[cmd.index("--schema") + 1]
+        built = run_agent.prepare_prompt(template, prompt, path)
+        args = run_agent.build_command(template, built, path)
+        if native:
+            assert args == ["agy", "-p", "check task", "--json-schema", str(schema)]
+        else:
+            assert built.count("unique_marker") == 1 and "check task" in built
+        return subprocess.CompletedProcess(cmd, 0, '{"structured_output":{"ok":1}}', "")
+
+    monkeypatch.setattr(_flow.subprocess, "run", intercept)
+    assert _flow.ask_agent("verifier", "check task", "shape.json") == {"ok": 1}
+
+
+def test_full_claude_usage_keeps_original_reply(tmp_path, monkeypatch, capsys):
+    import flow_history
+    import run_agent
+    agent = dict(family="anthropic", cmd=["claude", "-p"], prompt_via="stdin")
+    cfg = dict(roles=dict(implementer="claude"), agents=dict(claude=agent))
+    p = tmp_path / "prompt.md"
+    p.write_text("task")
+    event = dict(type="result", subtype="success", result="規格問題：請確認",
+                 usage=dict(input_tokens=20, cache_read_input_tokens=80, cache_creation_input_tokens=5,
+                            output_tokens=10))
+    invoke = Mock(return_value=(0, json.dumps(event), ""))
+    monkeypatch.setattr(run_agent, "ROOT", tmp_path)
+    monkeypatch.setattr(run_agent, "load_config", lambda: cfg)
+    monkeypatch.setattr(run_agent.roles, "require", Mock())
+    monkeypatch.setattr(run_agent, "find_executable", lambda x: x)
+    monkeypatch.setattr(run_agent, "invoke", invoke)
+    monkeypatch.setattr(sys, "argv", ["run_agent.py", "implementer", str(p)])
+    run_agent.main()
+    assert invoke.call_args.args[0] == ["claude", "-p", "--output-format", "json"]
+    assert capsys.readouterr().out == event["result"]
+    with flow_history.database(tmp_path) as db:
+        row = json.loads(db.execute("SELECT data FROM calls").fetchone()[0])
+        assert (row["input"], row["cached"], row["uncached"], row["total"]) == (105, 80, 25, 115)
+    with pytest.raises(SystemExit) as error:
+        run_agent.claude_reply(json.dumps(event | {"is_error": True, "result": "quota exhausted"}))
+    assert error.value.code == 72

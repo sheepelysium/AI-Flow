@@ -143,9 +143,10 @@ def remember(root, record, rev, lines, head):
         )
 
 
-def usage(output):
+def _usage(output):
     """Read final CLI usage once. Never count reasoning or cache twice."""
     result = dict(input=None, cached=None, output=None, total=None)
+    uncached = None
     try:
         events = [json.loads(output)]
     except ValueError:
@@ -156,7 +157,7 @@ def usage(output):
             except ValueError:
                 continue
     for event in events:
-        if not isinstance(event, dict) or event.get("type") not in (
+        if not isinstance(event, dict) or event.get("parent_tool_use_id") or event.get("type") not in (
             None,
             "result",
             "turn.completed",
@@ -180,16 +181,24 @@ def usage(output):
             cache = number("cache_read_input_tokens")
             if i is not None:
                 i += (cache or 0) + (number("cache_creation_input_tokens") or 0)
-        if "cache_read_tokens" in u:  # agy 的欄位。input_tokens 不含這一項，未確認計費口徑前不併入 total
+        if "cache_read_tokens" in u:  # agy 依原始欄位分列，勿重複扣除快取
             cache = number("cache_read_tokens")
         details = u.get("input_tokens_details")
-        if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+        if isinstance(details, dict) and type(details.get("cached_tokens")) is int and details["cached_tokens"] >= 0:
             cache = details["cached_tokens"]
         total = number("total_tokens")
         if total is None and i is not None and o is not None:
             total = i + o
         result = dict(input=i, cached=cache, output=o, total=total)
-    return result
+        if "cache_read_tokens" in u:
+            uncached = i  # 沿用專案 agy 口徑，input 與 cache_read 分開
+        else:
+            uncached = i - cache if i is not None and cache is not None and cache <= i else None
+    return result, uncached
+
+
+def usage(output):
+    return _usage(output)[0]
 
 
 def log_call(root, agent, stage, start, code, output, call_id=None):
@@ -203,6 +212,7 @@ def log_call(root, agent, stage, start, code, output, call_id=None):
         None,
     )
     end = datetime.now(timezone.utc)
+    counts, uncached = _usage(output)
     data = dict(
         project=root.name,
         stage=stage,
@@ -217,11 +227,8 @@ def log_call(root, agent, stage, start, code, output, call_id=None):
         end=end.isoformat(),
         seconds=(end - start).total_seconds(),
         exit=code,
-        **usage(output),
-    )
-    i, c = data["input"], data["cached"]
-    data["uncached"] = (
-        i - c if i is not None and c is not None and 0 <= c <= i else None
+        uncached=uncached,
+        **counts,
     )
     with database(root) as db:
         db.execute(

@@ -45,11 +45,19 @@ def project_test_error(root):
     try:
         cmd = [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
         config = root / "ai-flow.toml"
-        if config.is_file() and tomllib.loads(config.read_text(encoding="utf-8")).get("learning"):
-            cmd = [sys.executable, str(root / "scripts" / "_baseline.py")]
-        result = subprocess.run(cmd,
-                                cwd=root, capture_output=True, encoding="utf-8", errors="replace",
-                                env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=600)
+        learning = config.is_file() and tomllib.loads(config.read_text(encoding="utf-8")).get("learning")
+        with tempfile.TemporaryDirectory() as tmp:
+            junit = Path(tmp) / "tests.xml"
+            if learning:
+                cmd = [sys.executable, str(root / "scripts" / "_baseline.py")]
+            else:
+                cmd.append(f"--junitxml={junit}")
+            result = subprocess.run(cmd, cwd=root, capture_output=True, encoding="utf-8", errors="replace",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=600)
+            try:
+                failures = junit_failures(junit) if result.returncode == 1 else []
+            except (OSError, ET.ParseError):
+                failures = []  # 診斷失敗仍保留原始的 pytest 退出碼與錯誤
     except subprocess.TimeoutExpired:
         print("tests/ 執行逾時（600 秒）", file=sys.stderr)
         raise SystemExit(124)
@@ -57,7 +65,8 @@ def project_test_error(root):
     if waiting:
         print(f"有 {waiting[1]} 項人工練習待完成，僅一般回歸通過")
     if result.returncode:
-        return f"tests/ 沒有全部通過（exit {result.returncode}）\n" + (result.stdout + result.stderr)[-1500:]
+        summary = failure_summary(failures) or (result.stdout + result.stderr)[-1500:]
+        return f"tests/ 沒有全部通過（exit {result.returncode}）\n" + summary
     return ""
 
 
@@ -223,6 +232,37 @@ def run_pytest(workdir, tests, cfg, junit_path):
     return code, " ".join(cmd[1:]), output
 
 
+def junit_failures(path):
+    """僅供公開測試定位。保留參數化名稱，不把整段 traceback 或擷取的 stdout 送回模型。"""
+    if not path.is_file():
+        return []
+    rows = []
+    for case in ET.parse(path).iter("testcase"):
+        for problem in case:
+            if problem.tag not in ("failure", "error"):
+                continue
+            parts = case.get("classname", "").split(".")
+            module = next((i for i in reversed(range(len(parts)))
+                           if parts[i].startswith("test_") or parts[i].endswith("_test")), len(parts)-1)
+            file = case.get("file") or "/".join(parts[:module+1]) + ".py"
+            node = "::".join([file.replace("\\", "/"), *parts[module+1:], case.get("name", "")])
+            locations = re.findall(r"^([^\n]+?\.py:\d+):", problem.text or "", re.M)
+            message = " ".join(problem.get("message", "").split())[:240]
+            rows.append(dict(node=node, kind=problem.tag, message=message,
+                             location=locations[-1] if locations else ""))
+    return rows
+
+
+def failure_summary(rows):
+    """保留 pytest 的 FAILED/ERROR 前綴，讓 Lite 仍只修明確的斷言失敗。"""
+    lines = []
+    for row in rows:
+        label = "FAILED" if row["kind"] == "failure" else "ERROR"
+        where = f" ({row['location']})" if row["location"] else ""
+        lines.append(f"{label} {row['node']} - {row['message']}{where}")
+    return "\n".join(lines)
+
+
 def parse_junit(junit_path):
     counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
     if not Path(junit_path).exists():
@@ -355,12 +395,10 @@ def extract_json(text):
 def ask_agent(role, prompt, schema, cwd=None):
     """請某個角色回答 prompt，回傳符合 schema（相對於專案根目錄的路徑）的 JSON 物件。
 
-    schema 內容會附在 prompt 後面，所以不支援 --json-schema 這類參數的 CLI 也能用。
+    由 run_agent 依實際角色決定傳入 schema 路徑或附加格式說明。
     cwd 用來讓 agent 在別的資料夾執行（例如空資料夾，讓它看不到專案檔案）。
     """
     schema_file = ROOT / schema
-    prompt += ("\n\n## 輸出格式\n\n只輸出一份符合以下 JSON Schema 的 JSON，不要有其他文字。\n\n"
-               f"```json\n{schema_file.read_text(encoding='utf-8').strip()}\n```\n")
     with tempfile.TemporaryDirectory() as tmp:
         prompt_file = Path(tmp) / "prompt.md"
         prompt_file.write_text(prompt, encoding="utf-8")

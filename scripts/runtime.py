@@ -1,5 +1,6 @@
 """Model CLI timeouts, failure codes and read-only subscription probes."""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -41,7 +42,8 @@ def classify(code, message):
 
 
 def terminate(proc):
-    if proc.poll() is not None:
+    # POSIX 先處理整個程序群組。先 poll 回收已退出的 CLI，會漏掉仍占用管線的工具。
+    if proc.returncode is not None or (os.name == "nt" and proc.poll() is not None):
         return
     if os.name == "nt":
         try:
@@ -58,10 +60,51 @@ def terminate(proc):
     proc.wait()
 
 
-def invoke(cmd, cwd, payload, timeout):
+def _stream(proc, payload, timeout, stop_when):
+    """同時排空兩個管線。只有主執行緒負責終止子程序，Windows 也可使用。"""
+    deadline = time.monotonic() + timeout
+    lines = []
+
+    def send():
+        try:
+            with proc.stdin:
+                proc.stdin.write(payload)
+        except BrokenPipeError:
+            pass  # CLI 可能在讀取提示前就因設定錯誤退出
+
+    def read():
+        for line in proc.stdout:
+            lines.append(line)
+            if stop_when(line):
+                return True
+        return False
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        error = pool.submit(proc.stderr.read)
+        writer = pool.submit(send)
+        try:
+            stopped = pool.submit(read).result(timeout)
+            if stopped:
+                terminate(proc)
+            writer.result(max(0, deadline - time.monotonic()))
+            err = error.result(max(0, deadline - time.monotonic()))
+            code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            if stopped and (os.name == "nt" or code in (0, -signal.SIGKILL)):
+                code = "blocked"
+            return code, "".join(lines), err
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return 124, "".join(lines), ERRORS[124]
+        finally:
+            terminate(proc)
+
+
+def invoke(cmd, cwd, payload, timeout, *, stop_when=None):
     proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                             start_new_session=os.name != "nt")
+    if stop_when is not None:
+        with proc:
+            return _stream(proc, payload, timeout, stop_when)
     try:
         out, err = proc.communicate(payload, timeout=timeout)
         return proc.returncode, out, err

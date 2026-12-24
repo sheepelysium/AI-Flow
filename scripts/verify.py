@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from _flow import (ROOT, copy_worktree, export_from_ref, git, load_config,
-                   parse_junit, read_lock, run_pytest)
+                   failure_summary, junit_failures, parse_junit, read_lock, run_pytest)
 
 
 def is_cache(path):
@@ -92,6 +92,7 @@ def main():
         junit = Path(tmp) / "junit.xml"
         exit_code, command, output = run_pytest(work, lock["tests"], cfg, junit)
         counts = parse_junit(junit)
+        failures = junit_failures(junit) if exit_code == 1 else []
 
         hidden = None
         hidden_dir = verify_cfg.get("hidden_tests_dir")
@@ -124,6 +125,7 @@ def main():
         "spec_check": lock.get("spec_check", "none"),  # pass / skipped / none（舊版鎖定）
         "expected_tests": lock["expected"],
         "executed": counts,
+        "failures": failures,
         "acceptance_modified": modified,
         "acceptance_added_since_lock": added_since_lock,
         "acceptance_other_tickets_changed": other_changed,
@@ -144,6 +146,8 @@ def main():
     print(f"{ticket}: {result['verdict']}  ({counts['tests']}/{lock['expected']} 個測試)")
     for reason in reasons:
         print(f"  - {reason}")
+    if failures:
+        print(failure_summary(failures))
     if exit_code not in (0, 1):
         # 不是測試失敗，而是 pytest 沒跑起來（缺套件、語法錯誤、逾時）：把原因印出來，不要只留一個 exit code
         print("  pytest 沒有正常執行，輸出結尾：\n" + "\n".join("    " + line for line in output[-1500:].splitlines()))

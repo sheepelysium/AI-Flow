@@ -293,3 +293,52 @@ def test_shared_repair_budget(project, monkeypatch, persistent):
     assert worker.call_args_list[2].args[-1] == bad["issues"][0]
     assert autopilot.has_feat_commit("T01") == (not persistent)
     assert bool(_flow.git("branch", "--list", "wip/T01")) == persistent
+
+
+def test_stop_signal_only_from_main_assistant_after_tool_finishes():
+    stop = lite.stop_on_request()
+
+    def line(*blocks, role="assistant", parent=None, reason=None):
+        return json.dumps(dict(type=role, parent_tool_use_id=parent, message=dict(
+            role=role, stop_reason=reason, content=list(blocks))))
+
+    signal = dict(type="text", text="需要: 等待選擇")
+    assert not stop("需要: 這不是 JSON")
+    assert not stop(line(signal, parent="agent-1"))
+    assert not stop(line(signal, role="user"))
+    assert not stop(line(signal, reason="max_tokens"))
+    assert not stop(line(dict(type="text", text="日誌中顯示需要: 決定")))
+    assert not stop(line(dict(type="text", text="需要：  ")))
+    assert not stop(line(signal, dict(type="tool_use", id="w")))
+    assert not stop(line(signal))
+    assert not stop(line(dict(type="tool_result", tool_use_id="w", content="需要: 來自工具"), role="user"))
+    assert stop(line(signal, reason="end_turn"))
+
+    stream = [
+        line(dict(type="tool_use", id="w")),
+        line(signal),
+        line(dict(type="tool_result", tool_use_id="w", content="需要: 來自工具"), role="user"),
+        line(signal, reason="max_tokens"),
+        line(signal, parent="child"),
+        line(dict(type="text", text="完成"), reason="end_turn"),
+        json.dumps(dict(type="result", subtype="success", result="完成")),
+    ]
+    assert lite.parse_claude("\n".join(stream))[1] == "完成"
+
+
+def test_lite_report_counts_only_current_version(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.setattr(lite, "ROOT", tmp_path)
+    monkeypatch.setenv("AI_FLOW_TICKET", "T01")
+    for version, total in (("before", 123), ("current", 15), ("current", None)):
+        monkeypatch.setenv("AI_FLOW_VERSION", version)
+        data = json.dumps(dict(type="result", usage=dict(total_tokens=total))) if total else ""
+        lite.history.log_call(tmp_path, {}, "lite", datetime.now(timezone.utc), 0, data)
+    report = lite.write_report("T01", []).read_text(encoding="utf-8")
+    assert "CLI 用量覆蓋 1/2，已知 Token 15" in report
+
+
+@pytest.mark.parametrize("configured", [["--max-turns", "5"], ["--max-turns=5"], ["--max-turns", "100"], []])
+def test_turn_cap_respects_stricter_limit(configured):
+    expected = "5" if configured and "5" in configured[-1] else "30"
+    assert lite.limit_turns(["claude", "-p", *configured], 30) == ["claude", "-p", "--max-turns", expected]

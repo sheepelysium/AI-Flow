@@ -1047,8 +1047,10 @@ def test_lite_keeps_last_text_reply_when_goal_ends_on_an_empty_turn(tmp_path, mo
               {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
               {"type": "result", "subtype": "success", "num_turns": 30, "result": ""}]
 
-    def fake_invoke(cmd, root, payload, timeout):
+    def fake_invoke(cmd, root, payload, timeout, *, stop_when):
         assert payload.startswith("/goal ")
+        assert cmd[cmd.index("--max-turns") + 1] == "30"
+        assert stop_when(_json.dumps(events[0]))
         return 0, "\n".join(_json.dumps(e, ensure_ascii=False) for e in events), ""
 
     monkeypatch.setattr(lite, "ROOT", tmp_path)
@@ -1120,3 +1122,63 @@ def test_lite_decision_before_checks(workspace, monkeypatch, result, reply, stat
     assert checks.call_count == (1 if status == "done" else 0)
     writes = [c.args[0] for c in git.call_args_list if c.args[0] in ("add", "commit")]
     assert writes == (["add", "commit"] if status == "done" else [])
+
+
+def test_failure_ids_and_feedback_from_actual_locked_pytest(workspace, monkeypatch, capsys):
+    import json
+    import run_ticket
+    import verify
+
+    root, cfg = workspace
+    cfg["roles"]["implementer"] = "stub"
+    hidden = root / "private"
+    hidden.mkdir()
+    (hidden / "test_hidden.py").write_text("def test_secret_marker(): assert False, 'hidden_marker'\n")
+    cfg["verify"]["hidden_tests_dir"] = str(hidden)
+    cfg["verify"]["watch_paths"] = []
+    lock = dict(tests=["acceptance/test_t01.py"], expected=2, tag="accept/T01", commit="abc")
+    monkeypatch.setattr(verify, "ROOT", root)
+    monkeypatch.setattr(verify, "load_config", lambda: cfg)
+    monkeypatch.setattr(verify, "read_lock", lambda _: lock)
+    monkeypatch.setattr(verify, "locked_changes", lambda *_: ([], [], []))
+    monkeypatch.setattr(verify, "changed_since", lambda *_: [])
+    monkeypatch.setattr(verify, "copy_worktree", lambda work: None)
+
+    def export(tag, paths, work):
+        folder = work / "acceptance"
+        folder.mkdir()
+        (folder / "pytest.ini").write_text("[pytest]\n")
+        (folder / "test_t01.py").write_text(
+            "import pytest\n@pytest.mark.parametrize('x', [1,2])\n"
+            f"def test_c1_case(x):\n    assert x != {bad}\n")
+
+    monkeypatch.setattr(verify, "export_from_ref", export)
+    monkeypatch.setattr(sys, "argv", ["verify.py", "T01"])
+    signatures = []
+    for bad in (1, 2):
+        with pytest.raises(SystemExit) as exc:
+            verify.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr().out
+        record = (root / "verdicts/T01.machine.json").read_text(encoding="utf-8")
+        assert "secret_marker" not in output + record and "hidden_marker" not in output + record
+        assert json.loads(record)["hidden"]["failures"] == 1
+        assert f"test_c1_case[{bad}]" in output and "test_t01.py:4" in output
+        assert f"assert {bad} != {bad}" in output
+        signatures.append(run_ticket.failure_signature("verify", output))
+    assert signatures[0] and signatures[1] and signatures[0] != signatures[1]
+    assert run_ticket.failure_signature("verify", "T01: fail  (2/2 個測試)\n  - pytest exit code 1") is None
+    a = "FAILED test_t01.py::test_c1_fee[card - a] - assert 2 == 3"
+    b = a.replace("card - a", "card - b")
+    assert run_ticket.failure_signature("verify", a) != run_ticket.failure_signature("verify", b)
+
+
+def test_project_regression_summary_keeps_mixed_failure_types(tmp_path):
+    import _flow
+    folder = tmp_path / "tests"
+    folder.mkdir()
+    (folder / "test_amount.py").write_text(
+        "def test_fee(): assert 3 == 2\ndef test_rate(): raise ValueError('invalid')\n")
+    summary = _flow.project_test_error(tmp_path)
+    assert "FAILED tests/test_amount.py::test_fee - assert 3 == 2" in summary
+    assert "FAILED tests/test_amount.py::test_rate - ValueError" in summary
